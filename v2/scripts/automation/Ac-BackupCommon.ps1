@@ -214,11 +214,14 @@ function Invoke-AcSecretCli([string]$Node, [string[]]$CliArgs, [byte[]]$Secret) 
   $info = [Diagnostics.ProcessStartInfo]::new($Node)
   $info.UseShellExecute = $false
   $info.RedirectStandardInput = $true
+  $info.RedirectStandardOutput = $true
   $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+  $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
   $info.WorkingDirectory = (Get-Location).ProviderPath
   foreach ($arg in $CliArgs) { $info.ArgumentList.Add($arg) }
   $proc = [Diagnostics.Process]::Start($info)
   try {
+    $output = $proc.StandardOutput.ReadToEndAsync()
     $writeError = $null
     try { $proc.StandardInput.BaseStream.Write($Secret, 0, $Secret.Length) }
     catch { $writeError = $_ }
@@ -226,6 +229,8 @@ function Invoke-AcSecretCli([string]$Node, [string[]]$CliArgs, [byte[]]$Secret) 
     $proc.WaitForExit()
     if ($proc.ExitCode) { throw "cli.ts bundle command failed (exit $($proc.ExitCode))" }
     if ($writeError) { throw $writeError }
+    $result = $output.GetAwaiter().GetResult()
+    if ($result.Length) { Write-Output $result }
   } finally {
     $proc.Dispose()
   }
@@ -299,4 +304,26 @@ function Get-AcCloudBackupProblem([string]$Destination, [string]$KeyPath, [datet
   $latest = Get-AcCloudBundles $Destination $ArchiveMode | Where-Object Stamp -le ($utc.AddMinutes(5)) | Sort-Object Stamp -Descending | Select-Object -First 1
   if (-not $latest) { return "No complete cloud backup in $Destination" }
   if ($latest.Stamp -le $utc.AddHours(-26)) { return "The newest complete cloud backup is from $($latest.Stamp.ToString('u'))" }
+}
+function Write-AcIssueJournal([string]$DataRoot, [ValidateSet('backup-failed', 'watchdog')][string]$Kind,
+  [datetime]$ObservedAt, [ValidatePattern('^[a-f0-9]{32}$')][string]$Id, [System.Collections.IDictionary]$Checks) {
+  Assert-AcNotOneDrive $DataRoot
+  $utc = $ObservedAt.ToUniversalTime()
+  $at = $utc.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+  $stamp = $utc.ToString("yyyy-MM-dd'T'HHmmssfff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+  $entry = [ordered]@{ id = $Id; at = $at; kind = $Kind }
+  if ($Kind -eq 'watchdog') { $entry.checks = $Checks }
+  $folder = Join-Path $DataRoot 'issue-inbox'
+  $directory = [IO.Directory]::CreateDirectory($folder)
+  if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'Agent Commons issue inbox must be a regular directory.'
+  }
+  $target = Join-Path $folder "$stamp-$Id.json"
+  $temporary = "$target.tmp"
+  try {
+    [IO.File]::WriteAllText($temporary, ($entry | ConvertTo-Json -Depth 4 -Compress))
+    [IO.File]::Move($temporary, $target)
+  } finally {
+    if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+  }
 }

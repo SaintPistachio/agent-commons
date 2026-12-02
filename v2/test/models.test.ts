@@ -85,8 +85,8 @@ test('registry discovery includes responses models, distinguishes profile prefer
   // Discovery reports registry facts; the store marks the models profiles use as preferred.
   for (const model of preferred) assert.equal(rows.find(row => row.model === model)?.state, 'verified', model);
   assert.equal(rows.find(row => row.model === 'gpt-7.2')?.state, 'verified');
-  // The registry's own efforts are kept; the documented API efforts are added for every Responses model.
-  for (const effort of ['high', 'low']) assert.ok(rows.find(row => row.model === 'gpt-7.2')?.efforts?.includes(effort), effort);
+  // Registry presence establishes Responses registration. Effort support needs separate capability evidence.
+  assert.deepEqual(rows.find(row => row.model === 'gpt-7.2')?.efforts, []);
   assert.ok(!rows.some(row => row.model === 'audio-only'));
   assert.ok(rows.every(row => row.source === 'registry'));
 });

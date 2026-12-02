@@ -1,13 +1,13 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-Makes a private off-drive copy and optionally publishes an encrypted cloud bundle.
+Makes a private off-drive copy and optionally publishes a standard or encrypted cloud bundle.
 
 .DESCRIPTION
 Run nightly by AgentCommons-OffDriveBackup. Reads <DataRoot>\backup-config.json.
 The off-drive backup archive is additive, with retention only for automatic database copies.
 The separate mirror contains recovery files and an online helper-ledger snapshot.
-The cloud destination receives only an encrypted bundle and its two sidecars; retention runs after SHA-256 readback.
+The cloud destination receives only the configured bundle and its two sidecars. Retention runs after SHA-256 readback.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -22,6 +22,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false   # Robocopy codes 0–7 are successes.
 . (Join-Path $PSScriptRoot 'Ac-BackupCommon.ps1')
 $log = $null
+$runId = [guid]::NewGuid().ToString('N')
 function Write-Log([string]$Line) {
   $text = "$((Get-Date).ToString('s')) $Line"
   Write-Output $text
@@ -77,6 +78,7 @@ function Publish-AcCloudBackup([string]$Cloud, [string]$Key, [string]$RecoveryKe
     if ($helperSelection.configured -or [IO.File]::Exists($ledger)) {
       $bundleArgs += @('--helper-root', $helper)
     }
+    if ([IO.File]::Exists($geminiLedger)) { $bundleArgs += @('--gemini-helper-root', $geminiRoot) }
     Invoke-AcCloudBundleCli $node $bundleArgs $Key $RecoveryKeyFile $ArchiveMode
     $sidecars = Get-AcBundleSidecars $archive
     if (-not [IO.File]::Exists($archive) -or -not $sidecars) { throw 'bundle-create did not produce an archive and both sidecars' }
@@ -135,6 +137,9 @@ try {
     [IO.Path]::GetFullPath($env:AGENT_COMMONS_GEMINI_HELPER_ROOT.Trim(), $DataRoot)
   } else { Join-Path (Split-Path $helper -Parent) 'gemini-capabilities' }
   $geminiLedger = Join-Path $geminiRoot '.local\usage.sqlite3'
+  if ($env:AGENT_COMMONS_GEMINI_HELPER_ROOT -and -not [IO.File]::Exists($geminiLedger)) {
+    throw "Configured Gemini API helper ledger is missing: $geminiLedger"
+  }
   if (-not [IO.File]::Exists($ledger)) {
     if ($helperSelection.configured) { throw "Configured API helper ledger is missing: $ledger" }
     Write-Warning "No API helper ledger at $ledger. This generation backs up Agent Commons data only."
@@ -143,7 +148,9 @@ try {
   foreach ($root in @($DataRoot, $helper, $geminiRoot, $cloud)) { Assert-AcSeparatePaths $Destination $root }
   Assert-AcSeparatePaths $cloud $DataRoot
   Assert-AcSeparatePaths $cloud $helper
+  Assert-AcSeparatePaths $cloud $geminiRoot
   Assert-AcSeparatePaths $recoveryKeyFile $helper
+  Assert-AcSeparatePaths $recoveryKeyFile $geminiRoot
   Assert-AcSeparatePaths $cloud (Get-AcCheckout $PSScriptRoot)
 
   $source = Join-Path $DataRoot 'backups'
@@ -177,8 +184,10 @@ try {
         Copy-AcDirectory $from (Join-Path $mirror $name) $copyOptions
       }
     }
-    $tools = Join-Path $DataRoot 'tools.json'
-    if ([IO.File]::Exists($tools)) { Copy-Item -LiteralPath $tools -Destination (Join-Path $mirror 'tools.json') -Force }
+    foreach ($name in 'tools.json', 'backup-config.json', 'worker-policy.json', 'embeddings.json') {
+      $from = Join-Path $DataRoot $name
+      if ([IO.File]::Exists($from)) { Copy-Item -LiteralPath $from -Destination (Join-Path $mirror $name) -Force }
+    }
 
     $helperMirror = Join-Path $mirror 'openai-capabilities'
     if ([IO.File]::Exists($ledger)) {
@@ -216,14 +225,20 @@ try {
 
   if ($cloud -and -not $SkipCloud) {
     $key = Get-AcCloudKeyPath $DataRoot
-    if ($archiveMode -eq 'encrypted' -and -not $recoveryKeyFile -and -not [IO.File]::Exists($key)) { Write-Warning 'Cloud backup skipped: run Set-AcBackupPassphrase.ps1 first.' }
-    elseif ($PSCmdlet.ShouldProcess($cloud, 'Publish and verify cloud backup, then apply retention')) {
+    if ($archiveMode -eq 'encrypted' -and -not $recoveryKeyFile -and -not [IO.File]::Exists($key)) { throw 'Cloud backup requires an encryption credential. Configure a recovery key or run Set-AcBackupPassphrase.ps1.' }
+    if ($PSCmdlet.ShouldProcess($cloud, "Publish and verify $archiveMode cloud backup, then apply retention")) {
       Publish-AcCloudBackup $cloud $key $recoveryKeyFile $archiveMode
     }
   }
 } catch {
   $message = "failed: $($_.Exception.Message)"
   Write-Log $message
+  if (-not $WhatIfPreference) {
+    if ($DataRoot -and [IO.Directory]::Exists($DataRoot)) {
+      try { Write-AcIssueJournal $DataRoot 'backup-failed' ([datetime]::UtcNow) $runId }
+      catch { Write-Warning "Could not record the failed backup run for Agent Commons Issues: $($_.Exception.Message)" }
+    }
+  }
   exit 1
 }
 exit 0

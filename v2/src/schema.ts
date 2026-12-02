@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { backfillMemoryIndex } from './recall.ts';
 
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 28;
 
 /** Small normalized rows; list fields are JSON arrays of short strings. Each step upgrades one version. */
 export function migrate(db: DatabaseSync): void {
@@ -496,6 +496,61 @@ export function migrate(db: DatabaseSync): void {
     try {
       addColumn(db, 'tasks', 'integrated_revision', 'TEXT');
       db.exec('PRAGMA user_version = 26; COMMIT');
+    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+  }
+  if (version < 27) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS group_workloads (
+          id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES discussions(id),
+          number INTEGER NOT NULL, name TEXT NOT NULL, brief TEXT NOT NULL,
+          evidence_id TEXT NOT NULL REFERENCES artifacts(id), revision TEXT, cwd TEXT,
+          phase TEXT NOT NULL CHECK(phase IN ('determination','discussion','escalation','final','done')),
+          state TEXT NOT NULL, outcome TEXT, created_at TEXT NOT NULL, finished_at TEXT,
+          UNIQUE(room_id,number)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS group_one_active ON group_workloads(room_id) WHERE phase <> 'done';
+        PRAGMA user_version = 27;
+        COMMIT;
+      `);
+    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+  }
+  if (version < 28) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      addColumn(db, 'jobs', 'issue_signals', "TEXT NOT NULL DEFAULT '[]'");
+      addColumn(db, 'jobs', 'issue_imported', 'INTEGER NOT NULL DEFAULT 0');
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS issue_pending_jobs ON jobs(seq) WHERE issue_imported < json_array_length(issue_signals);
+        CREATE TABLE IF NOT EXISTS issues (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, source TEXT NOT NULL,
+          component TEXT NOT NULL, code TEXT NOT NULL, summary TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','acknowledged','resolved')),
+          version INTEGER NOT NULL DEFAULT 1, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+          occurrence_count INTEGER NOT NULL DEFAULT 0, resolved_at TEXT,
+          condition_active INTEGER NOT NULL DEFAULT 0, repair_task_id TEXT REFERENCES tasks(id),
+          UNIQUE(scope,source,component,code)
+        );
+        CREATE INDEX IF NOT EXISTS issues_recent ON issues(status,last_seen DESC,id DESC);
+        CREATE TABLE IF NOT EXISTS issue_occurrences (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL REFERENCES issues(id),
+          source_key TEXT NOT NULL UNIQUE, at TEXT NOT NULL, summary TEXT NOT NULL,
+          actor_id TEXT REFERENCES actors(id), job_id TEXT REFERENCES jobs(id), task_id TEXT REFERENCES tasks(id)
+        );
+        CREATE INDEX IF NOT EXISTS issue_occurrences_recent ON issue_occurrences(issue_id,id DESC);
+        CREATE TABLE IF NOT EXISTS issue_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL REFERENCES issues(id),
+          at TEXT NOT NULL, action TEXT NOT NULL, actor_id TEXT REFERENCES actors(id),
+          reason TEXT, evidence TEXT, task_id TEXT REFERENCES tasks(id)
+        );
+        CREATE INDEX IF NOT EXISTS issue_events_recent ON issue_events(issue_id,id DESC);
+        CREATE TABLE IF NOT EXISTS issue_watchdog_state (
+          id INTEGER PRIMARY KEY CHECK(id=1), checked_at TEXT NOT NULL, entry_id TEXT NOT NULL
+        );
+        PRAGMA user_version = 28;
+        COMMIT;
+      `);
     } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
   }
 }

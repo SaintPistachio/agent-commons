@@ -45,6 +45,16 @@ export const EFFORT_MULTIPLIERS: Record<string, number> = {
   ultra: 8.0,
 };
 
+export const isMaxEffort = (effort: string | null) => effort === 'max' || effort === 'xhigh' || effort === 'ultra';
+
+export function compatibleEffort(levels: readonly string[], requested: string, allowMax: boolean): string | undefined {
+  if (levels.includes(requested)) return requested;
+  const target = EFFORT_MULTIPLIERS[requested] ?? EFFORT_MULTIPLIERS.medium;
+  return levels.filter(level => EFFORT_MULTIPLIERS[level] && (allowMax || !isMaxEffort(level)))
+    .sort((a, b) => Math.abs(EFFORT_MULTIPLIERS[a] - target) - Math.abs(EFFORT_MULTIPLIERS[b] - target)
+      || EFFORT_MULTIPLIERS[a] - EFFORT_MULTIPLIERS[b])[0];
+}
+
 const MAX_EFFORT_ORDER = ['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'min'] as const;
 
 export function modelPricing(modelOrLine: string | null | undefined): ModelRateSpec | null {

@@ -12,7 +12,7 @@ import warnings
 from datetime import timedelta
 from pathlib import Path
 
-from . import api, dpapi, inventory
+from . import api, dpapi, inventory, project_session
 from .dpapi import HelperError
 from .ledger import DEFAULT_POLICY, Ledger, micro, now_utc, usd
 
@@ -124,9 +124,21 @@ class Helper:
         return catalog
 
     # ---- views ---------------------------------------------------------------------------------------------
-    def status(self):
+    def status(self, *, ac_job=False):
         present = self.key_file.is_file()
         fingerprint = self.fingerprint(self.key()) if present else None
+        if ac_job:
+            ac_billing = self.ledger.ac_billing(fingerprint)
+            if ac_billing is not None:
+                blocker = ac_billing["blocker"]
+                if not present:
+                    blocker = "credential_missing"
+                elif self.registry.get("key_fingerprint", fingerprint) != fingerprint:
+                    blocker = "model_catalog_credential_changed"
+                elif not self.registry.get("models"):
+                    blocker = "registry_empty"
+                return {"status": "blocked" if blocker else "ready",
+                        "blockers": [blocker] if blocker else [], "ac_billing": {**ac_billing, "blocker": blocker}}
         blockers = self.ledger.blockers(fingerprint)
         if not present:
             blockers.append("credential_missing")
@@ -147,7 +159,7 @@ class Helper:
         return self.status()
 
     # ---- invoke --------------------------------------------------------------------------------------------
-    def invoke(self, request):
+    def invoke(self, request, call_tool=None, *, ac_job=False):
         for field in ("job_id", "model", "prompt", "max_cost_usd", "purpose", "deliverable"):
             if not isinstance(request.get(field), str) or not request[field].strip():
                 raise HelperError("invalid_input", f"{field} is required")
@@ -166,19 +178,30 @@ class Helper:
         micro(request["max_cost_usd"], "max_cost_usd")
         key = self.key()
         fingerprint = self.fingerprint(key)
+        provider_cutoff = ac_job and self.ledger.ac_billing(fingerprint) is not None
         if self.registry.get("key_fingerprint", fingerprint) != fingerprint:
             raise HelperError("model_catalog_credential_changed", "Refresh model discovery for the current Gemini key")
-        minimum_reservation = api.reservation_microusd(entry, now_utc(), 0, max_tokens + thinking, self.policy["reservation_margin"])
-        self.ledger.preflight(request, minimum_reservation, fingerprint)
         deadline = None
         if "timeout_ms" in request:
             timeout_ms = request["timeout_ms"]
             if type(timeout_ms) is not int or timeout_ms < 60_000:
                 raise HelperError("invalid_input", "timeout_ms must allow at least 60 seconds")
             deadline = time.monotonic() + timeout_ms / 1_000 - 10
+        if "project_tools" in request or call_tool is not None:
+            if call_tool is None or deadline is None or "project_tools" not in request:
+                raise HelperError("invalid_project_tools", "Project tools need the AC stdio exchange and a job deadline")
+            return project_session.run(self, request, entry, key, fingerprint, max_tokens, thinking, deadline, call_tool,
+                                       provider_cutoff=provider_cutoff)
+        minimum_reservation = api.reservation_microusd(entry, now_utc(), 0, max_tokens + thinking, self.policy["reservation_margin"])
+        self.ledger.preflight(request, minimum_reservation, fingerprint, provider_cutoff=provider_cutoff)
         count_timeout = min(60, max(1, deadline - time.monotonic() - 1)) if deadline is not None else 60
-        input_tokens = api.count_tokens(key, request["model"], request["prompt"], request.get("system"),
-                                        timeout=count_timeout, **self._kw())
+        try:
+            input_tokens = api.count_tokens(key, request["model"], request["prompt"], request.get("system"),
+                                            timeout=count_timeout, **self._kw())
+        except HelperError as exc:
+            if provider_cutoff and exc.code == "http_402":
+                self.ledger.refuse_ac_billing()
+            raise
         if "input_token_limit" in entry and input_tokens > entry["input_token_limit"]:
             raise HelperError("invalid_input", "The prompt exceeds this Gemini model's input limit")
         timeout = int(self.policy["request_timeout_seconds"])
@@ -187,8 +210,10 @@ class Helper:
             if timeout < 1:
                 raise HelperError("job_time_exhausted", "The time budget ran out during token counting; nothing was generated")
         reservation = api.reservation_microusd(entry, now_utc(), input_tokens, max_tokens + thinking, self.policy["reservation_margin"])
-        self.ledger.reserve(request, reservation, fingerprint)
+        self.ledger.reserve(request, reservation, fingerprint, provider_cutoff=provider_cutoff)
         try:
+            if provider_cutoff:
+                self.ledger.require_ac_billing(fingerprint)
             reply = api.generate(key, request["model"], request["prompt"], system=request.get("system"), max_output_tokens=max_tokens,
                                  thinking_budget=thinking, timeout=timeout, **self._kw())
         except api.Uncertain as exc:
@@ -196,14 +221,21 @@ class Helper:
             return {"status": "uncertain", "job_id": request["job_id"], "error_code": str(exc),
                     "next_action": "The request may have been processed; its reservation stays held until settle-uncertain"}
         except HelperError as exc:
-            self.ledger.settle(request["job_id"], "failed", 0, error=exc.code)
+            self.ledger.settle(request["job_id"], "failed", 0, error=exc.code,
+                               billing_refusal=provider_cutoff and exc.code == "http_402")
             raise
         except BaseException:
             self.ledger.mark_uncertain(request["job_id"], "local_interrupted")
             raise
         cost = api.actual_microusd(entry, now_utc(), reply["usage"])
-        result = {"status": "completed", "job_id": request["job_id"], "model": reply["model_version"] or request["model"], "text": reply["text"],
-                  "usage": reply["usage"], "finish_reason": reply["finish_reason"], "cost_usd": usd(cost)}
+        return self.save_result(request, reservation, reply, cost, reply["usage"])
+
+    def save_result(self, request, reservation, reply, cost, usage):
+        model_version = reply.get("model_version")
+        served_model = model_version.strip() if isinstance(model_version, str) else ""
+        result = {"status": "completed", "job_id": request["job_id"], "model": served_model or request["model"],
+                  "served_model": served_model or None, "text": reply["text"],
+                  "usage": usage, "finish_reason": reply["finish_reason"], "cost_usd": usd(cost)}
         if cost > reservation:
             result["warning"] = "overrun: the charge exceeded the reservation; new requests are paused until clear-overrun"
         destination = self._result_path(request["job_id"])
@@ -212,7 +244,7 @@ class Helper:
             destination.write_text(json.dumps(result, ensure_ascii=True), encoding="utf-8")
         finally:
             # Record the provider's known cost even if the result file could not be written.
-            self.ledger.settle(request["job_id"], "completed", cost, usage=reply["usage"])
+            self.ledger.settle(request["job_id"], "completed", cost, usage=usage)
         return result
 
 
@@ -231,13 +263,30 @@ def _read_key():
             raise HelperError("hidden_input_unavailable", "This console cannot hide input; run Enter-ApiKey.ps1 in a normal terminal") from None
 
 
+def _stdio_project_tool(name, arguments):
+    print(json.dumps({"project_call": {"name": name, "arguments": arguments}}, ensure_ascii=True), flush=True)
+    try:
+        response = json.loads(sys.stdin.buffer.readline(128_001).decode("utf-8"))
+    except ValueError as exc:
+        raise HelperError("project_tool_exchange", "The AC project tool response was invalid") from exc
+    result = response.get("result") if isinstance(response, dict) else None
+    if not isinstance(result, str) or len(result) > 20_000:
+        raise HelperError("project_tool_exchange", "The AC project tool response was invalid")
+    return result
+
+
 def main(argv=None, helper=None):
     parser = argparse.ArgumentParser(description="Gemini API on prepaid Google Cloud credit, for Agent Commons")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("status", "credits", "enable", "disable", "set-key", "models", "sync-models", "clear-overrun"):
+    for name in ("credits", "enable", "disable", "set-key", "models", "sync-models", "clear-overrun",
+                 "enable-ac-billing", "disable-ac-billing"):
         sub.add_parser(name)
+    sub.add_parser("status").add_argument("--ac-job", action="store_true")
     sub.add_parser("refresh-funding").add_argument("--snapshot", required=True)
-    sub.add_parser("invoke").add_argument("--request", required=True)
+    invoke = sub.add_parser("invoke")
+    invoke.add_argument("--request", required=True)
+    invoke.add_argument("--project-tools-stdio", action="store_true")
+    invoke.add_argument("--ac-job", action="store_true")
     sub.add_parser("lookup").add_argument("--job-id", required=True)
     settle = sub.add_parser("settle-uncertain")
     settle.add_argument("--job-id", required=True)
@@ -247,7 +296,10 @@ def main(argv=None, helper=None):
     try:
         helper = helper or Helper()
         if args.command == "status":
-            return _print(helper.status())
+            return _print(helper.status(ac_job=args.ac_job))
+        if args.command in ("enable-ac-billing", "disable-ac-billing"):
+            fingerprint = helper.fingerprint(helper.key()) if args.command == "enable-ac-billing" else None
+            return _print({"status": "configured", "ac_billing": helper.ledger.configure_ac_billing(fingerprint)})
         if args.command == "credits":
             return _print(helper.ledger.credits())
         if args.command in ("enable", "disable"):
@@ -265,7 +317,9 @@ def main(argv=None, helper=None):
         if args.command == "refresh-funding":
             return _print(helper.refresh_funding(json.loads(Path(args.snapshot).read_text(encoding="utf-8-sig"))))
         if args.command == "invoke":
-            return _print(helper.invoke(json.loads(Path(args.request).read_text(encoding="utf-8-sig"))))
+            request = json.loads(Path(args.request).read_text(encoding="utf-8-sig"))
+            return _print(helper.invoke(request, _stdio_project_tool if args.project_tools_stdio else None,
+                                        ac_job=args.ac_job))
         if args.command == "lookup":
             return _print(helper.lookup(args.job_id))
         if args.command == "settle-uncertain":

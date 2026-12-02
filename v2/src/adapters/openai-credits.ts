@@ -14,6 +14,18 @@ function expiry(value: unknown): number {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? Date.parse(value) : NaN;
 }
 
+/** Provider availability is binary. No local estimate participates in admission in this mode. */
+export function providerCutoffUsage(reply: unknown): UsageSnapshot | undefined {
+  const billing = record(record(reply)?.ac_billing);
+  if (billing?.mode !== 'provider-cutoff') return;
+  const ready = billing.blocker === null;
+  const reason = typeof billing.blocker === 'string' && /^[a-z0-9_]{1,64}$/.test(billing.blocker)
+    ? billing.blocker : 'unverified';
+  return { rows: [{ pool: 'provider billing', window: 'availability', remaining_percent: ready ? 100 : 0, resets_at: null }],
+    source: ready ? 'Provider cutoff enabled; provider balance unknown' : `Provider cutoff paused: ${reason}`,
+    completeInventory: true };
+}
+
 /** Parse a local `credits` reply. Unknown or inconsistent amounts do not imply a full or empty grant. */
 export function openAICreditUsage(reply: unknown): UsageSnapshot {
   const credits = record(reply);

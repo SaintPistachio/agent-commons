@@ -5,6 +5,7 @@
  * Only scheduled checks and explicit operator requests may also invoke an official CLI updater.
  */
 import fs from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Store } from './store.ts';
@@ -14,12 +15,12 @@ import { compareCliVersions, isStableCliVersion, pendingStableVersion } from './
 import { pendingSdkVersion, SdkRecoveryRequired } from './adapters/sdk-freshness.ts';
 import { inspectSdkSwap, withSdkSwapFinalizer } from './adapters/openai-sdk.ts';
 import type { SdkRecoveryEvent } from './adapters/sdk-swap.ts';
-import { readAcpCatalog, resolveAntigravityAcp } from './adapters/antigravity-acp.ts';
+import { acpBinaryPath, acpFingerprint, readAcpCatalog, resolveAntigravityAcp } from './adapters/antigravity-acp.ts';
 
 type Check = 'probe' | 'daily' | 'now' | 'sdk-now';
 type ProbeStore = Pick<Store, 'platformState' | 'recordProbe' | 'beginCliUpdate' | 'finishCliUpdate' |
   'recordDiscovery' | 'seedProfiles' | 'recordDiscoveryFailure' | 'recordDiscoverySummary' | 'jobEvents' | 'jobState'> &
-  Partial<Pick<Store, 'db' | 'transaction' | 'setValidationOptions' | 'recordUsage' | 'recordUsageMeta' | 'recordUsageError' | 'usageFor' | 'blockUsageRead' | 'recordSdkSnapshot' | 'beginSdkUpdate' | 'finishSdkUpdate'>>;
+  Partial<Pick<Store, 'db' | 'transaction' | 'modelDiscoveryState' | 'setValidationOptions' | 'recordUsage' | 'recordUsageMeta' | 'recordUsageError' | 'usageFor' | 'blockUsageRead' | 'recordSdkSnapshot' | 'beginSdkUpdate' | 'finishSdkUpdate'>>;
 const errorText = (error: unknown) => String((error as Error)?.message ?? error).replace(/\s+/g, ' ').slice(0, 250);
 export const usageIdentity = (state: ReturnType<Store['platformState']>) =>
   JSON.stringify([state?.bin_selected_path ?? null, state?.bin_version ?? null, state?.binary_sha256 ?? null]);
@@ -45,6 +46,7 @@ export function recordSdkRecovery(store: Pick<Store, 'platformState' | 'recordPr
 
 const DAY = 24 * 60 * 60 * 1000;
 const CATALOG_CHECK = 60 * 1000;
+const CATALOG_RETRY = 30 * 60 * 1000;
 /** Match the guarded Antigravity helper's catalog lifetime. */
 const AG_CATALOG_TTL = 60 * 60 * 1000;
 /** Usage is re-read this often without a job (see refreshUsage). */
@@ -77,8 +79,33 @@ export class Prober {
   private readonly resetTimers = new Map<string, NodeJS.Timeout>();
   private readonly lastInventoryRecheck = new Map<string, number>();
   private readonly catalogStamps = new Map<string, string>();
-  private lastAgDiscovery = -Infinity;
   private catalogRefresh?: Promise<void>;
+  private agBinaryCheck?: { stamp: string; status: 'pending' | 'ready' | 'unavailable' };
+
+  /** A stat change schedules one shared hash check without blocking the group transaction. */
+  antigravityBinaryReady(): 'pending' | 'ready' | 'unavailable' {
+    const state = this.store.platformState('antigravity');
+    const command = resolveAntigravityAcp(this.options, this.overrides, state?.bin_path);
+    if (!command) return state?.bin_source === 'acp' ? 'unavailable' : 'ready';
+    let target: string, stamp: string;
+    try {
+      target = acpBinaryPath(command);
+      const stat = statSync(target);
+      stamp = JSON.stringify([target, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, command.prefix, state?.binary_sha256, state?.probe_state]);
+    } catch { return 'unavailable'; }
+    if (this.agBinaryCheck?.stamp === stamp) return this.agBinaryCheck.status;
+    const check = this.agBinaryCheck = { stamp, status: 'pending' as 'pending' | 'ready' | 'unavailable' };
+    void (async () => {
+      try {
+        const fingerprint = await acpFingerprint(command);
+        if (state?.probe_state !== 'verified' || state.bin_selected_path !== target || state.binary_sha256 !== fingerprint)
+          await this.probe('antigravity');
+        const current = this.store.platformState('antigravity');
+        check.status = current?.probe_state === 'verified' && current.binary_sha256 === fingerprint ? 'ready' : 'unavailable';
+      } catch { check.status = 'unavailable'; }
+    })();
+    return check.status;
+  }
   private stopped = false;
   private timer?: NodeJS.Timeout;
   private usageTimer?: NodeJS.Timeout;
@@ -116,10 +143,13 @@ export class Prober {
     }
     if (id === 'antigravity') {
       const directory = path.join(this.home, 'helpers', 'antigravity');
-      if (resolveAntigravityAcp(this.options, this.overrides)) {
+      if (resolveAntigravityAcp(this.options, this.overrides, this.store.platformState(id)?.bin_path)) {
         const stamp = 'acp:' + await fileStamp(path.join(directory, 'acp-catalog.json'));
-        const age = Date.now() - Date.parse(readAcpCatalog(this.home)?.observedAt ?? '');
-        return { stamp, expired: !Number.isFinite(age) || age < 0 || age >= AG_CATALOG_TTL };
+        const catalog = readAcpCatalog(this.home);
+        const state = this.store.platformState(id);
+        const age = Date.now() - Date.parse(catalog?.observedAt ?? '');
+        return { stamp, expired: !state?.binary_sha256 || catalog?.fingerprint !== state.binary_sha256 ||
+          !Number.isFinite(age) || age < 0 || age >= AG_CATALOG_TTL };
       }
       const catalog = path.join(directory, 'catalog.json');
       const files = ['catalog.json', 'routing-state.json', 'candidate-attempts.json', 'acceptance.json']
@@ -134,21 +164,27 @@ export class Prober {
     }
   }
 
-  /** Re-read changed native catalogs; retry an overdue AG cache on the usage interval after a failed read. */
+  /** Refresh every eligible route on the same schedule, with native change/expiry signals when available. */
   refreshModelCatalogs(): Promise<void> {
     if (this.stopped) return Promise.resolve();
     if (this.catalogRefresh) return this.catalogRefresh;
     const run = Promise.all(this.ids().map(async id => {
-      const canRead = () => !this.stopped && !this.running.has(id) &&
-        this.store.platformState(id)?.probe_state === 'verified' &&
-        (id !== 'antigravity' || (!this.observing.has(id) && this.usageReadAllowed(id)));
+      const canRead = () => {
+        if (this.stopped || this.running.has(id) || !adapter(id)?.discover) return false;
+        const state = this.store.platformState(id);
+        return state?.probe_state === 'verified' && state.last_update_result !== 'running' &&
+          (id !== 'antigravity' || (!this.observing.has(id) && this.usageReadAllowed(id)));
+      };
       try {
         if (!canRead()) return;
         const previousStamp = this.catalogStamps.get(id);
         const observation = await this.nativeCatalog(id, previousStamp);
-        if (!observation || !canRead()) return;
-        const overdue = observation.expired && Date.now() - this.lastAgDiscovery >= USAGE_REFRESH;
-        if (observation.stamp !== previousStamp || overdue) await this.discover(id);
+        if (!canRead()) return;
+        const attempt = this.store.modelDiscoveryState?.(id);
+        const elapsed = Date.now() - Date.parse(attempt?.last_attempt_at ?? '');
+        const dueAfter = attempt?.error || observation?.expired ? CATALOG_RETRY : DAY;
+        if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= dueAfter ||
+            (observation && observation.stamp !== previousStamp)) await this.discover(id);
       } catch { /* A concurrent stop can close the store during a read. */ }
     })).then(() => {}).finally(() => { this.catalogRefresh = undefined; });
     this.catalogRefresh = run;
@@ -341,17 +377,17 @@ export class Prober {
         ? { path: before.bin_selected_path, version: before.bin_version, source: before.bin_source ?? 'selected' }
         : undefined;
       const ctx: ProbeContext = { home: this.home, options: this.options, overrides: this.overrides,
-        binPath: before?.bin_path ?? null, cliVersion: selected?.version ?? null, selected };
+        binPath: before?.bin_path ?? null, cliVersion: selected?.version ?? null, selected,
+        selectedFingerprint: before?.probe_state === 'verified' ? before.binary_sha256 ?? null : null };
       try {
         const observation = await this.nativeCatalog(id);
         if (!sameSelection()) return;
         if (observation) this.catalogStamps.set(id, observation.stamp);
-        if (id === 'antigravity') this.lastAgDiscovery = Date.now();
         const rows = await platform.discover(ctx);
         if (!sameSelection()) return;
         const changed = this.store.recordDiscovery(id, rows);
         this.store.seedProfiles(id);
-        if ((id === 'codex' && selected) || (id === 'antigravity' && resolveAntigravityAcp(this.options, this.overrides))) {
+        if ((id === 'codex' && selected) || (id === 'antigravity' && resolveAntigravityAcp(this.options, this.overrides, ctx.binPath))) {
           // These discovery paths can republish the catalog we watch. Acknowledge their own successful write.
           const published = await this.nativeCatalog(id);
           if (published && sameSelection()) this.catalogStamps.set(id, published.stamp);
@@ -481,7 +517,7 @@ export class Prober {
           home: this.home, options: this.options, overrides: this.overrides,
           binPath: (before?.bin_path as string | null | undefined) ?? null,
           cliVersion: (before?.bin_version as string | null | undefined) ?? null,
-          selected, usage,
+          selected, usage, selectedFingerprint: before?.binary_sha256 ?? null,
           onUsageError: d => { diagnostic = d; },
         });
         if (this.stopped || !this.usageReadAllowed(id)) return;

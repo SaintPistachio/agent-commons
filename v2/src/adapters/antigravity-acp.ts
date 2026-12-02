@@ -2,15 +2,19 @@
  * Native Antigravity ACP client (`agy.exe acp --stdio`) for zero-inference probing,
  * structured model/effort discovery, and read-only advice job execution.
  */
+import { antigravityReceiptSchema, inspectAntigravityReceipt, waitForAntigravityReceipt } from './antigravity-receipt.ts';
+import { compatibleEffort } from './model-pricing.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Json } from '../store.ts';
 import type { SeedProfile } from './antigravity-inventory.ts';
 import { ENTITLEMENT_ERROR_PATTERN } from './model-pricing.ts';
-import { hashFile, helperEnv, killTree, workerEnv } from './shared.ts';
+import { hashFile, helperEnv, killTree, stopChild, workerEnv } from './shared.ts';
+import { spawnLocalWorker } from '../worker-supervisor.ts';
 import type {
   Active,
   ModelDiscoveries,
@@ -46,24 +50,33 @@ export interface AcpProbeSnapshot {
 export interface AcpCatalogRecord {
   observedAt: string;
   cliVersion: string;
+  fingerprint?: string;
   tier: { id: string | null; name: string | null };
   modelCount: number;
 }
 
 export interface AcpLaunchHooks {
+  qualifiedVersion?: string;
+  receiptSchema?: number;
   vendor: (model: unknown) => string | null;
   classifyQuotaFailure: (
     job: Json,
     ctx: RunContext,
     message: string,
-    reportedModel: string | null,
+    attemptedModel: string | null,
   ) => { error: string; reply: Json };
 }
 
 const ACP_CATALOG_FILE = 'acp-catalog.json';
 const ACP_CATALOG_TTL_MS = 60 * 60_000;
 const MAX_RESPONSE_CHARS = 2 * 1024 * 1024;
+const PROJECT_MCP_READ_TOOLS = new Set(['mcp_ac-project_read_file', 'mcp_ac-project_grep', 'mcp_ac-project_list_dir']);
 const QUOTA_ERROR_RE = /quota|rate.?limit|\b429\b|exhausted|limit reached/i;
+export function isAntigravityQuotaNotice(text: string): boolean {
+  const reply = text.trim();
+  return reply.length <= 500 && !reply.includes('@air1')
+    && /^(?:⚠\uFE0F?\s*)?(?:third-party|model|provider) quota reached\b/i.test(reply);
+}
 const EXTRA_STRIPPED_ENV = new Set([
   'AGY_ACP_CCPA_PROJECT',
   'AGY_ACP_ENABLE_OAUTH',
@@ -85,12 +98,34 @@ export function defaultAntigravityCliPath(overrides?: ProbeOverrides): string {
 export function resolveAntigravityAcp(
   options?: RunnerOptions,
   overrides?: ProbeOverrides,
+  pin?: string | null,
 ): RouteCommand | undefined {
-  if (overrides?.antigravityAcp) return overrides.antigravityAcp;
-  if (options?.antigravityAcp) return options.antigravityAcp;
   if (options?.antigravity || overrides?.antigravityHelperRoot) return undefined;
+  const configured = overrides?.antigravityAcp ?? options?.antigravityAcp;
+  if (pin) return configured?.file === pin ? configured : { file: pin };
+  if (configured) return configured;
   const cliPath = defaultAntigravityCliPath(overrides);
   return fs.existsSync(cliPath) ? { file: cliPath } : undefined;
+}
+
+export function acpBinaryPath(command: RouteCommand): string {
+  if (!path.isAbsolute(command.file)) throw new Error('ACP executable must use an absolute path');
+  const file = fs.realpathSync(command.file);
+  if (!fs.statSync(file).isFile()) throw new Error('ACP executable must be a regular file');
+  if (process.platform === 'win32' && path.extname(file).toLowerCase() !== '.exe')
+    throw new Error('ACP requires a native Windows executable');
+  return file;
+}
+
+export async function acpFingerprint(command: RouteCommand): Promise<string> {
+  const executable = acpBinaryPath(command);
+  const entries = await Promise.all((command.prefix ?? []).map(async argument => {
+    if (!path.isAbsolute(argument) || !fs.existsSync(argument) || !fs.statSync(argument).isFile()) return { argument };
+    const file = fs.realpathSync(argument);
+    return { argument, file, sha256: await hashFile(file) };
+  }));
+  return createHash('sha256').update(JSON.stringify({ version: 1, transport: 'acp', executable,
+    sha256: await hashFile(executable), entries })).digest('hex');
 }
 
 export function acpEnv(jobId?: string): NodeJS.ProcessEnv {
@@ -147,13 +182,14 @@ export function projectAcpDiscoveries(
   });
 }
 
-export function saveAcpCatalog(home: string, snapshot: AcpProbeSnapshot, observedAt: string): void {
+export function saveAcpCatalog(home: string, snapshot: AcpProbeSnapshot, observedAt: string, fingerprint: string): void {
   const dir = path.join(home, 'helpers', 'antigravity');
   fs.mkdirSync(dir, { recursive: true });
   const target = path.join(dir, ACP_CATALOG_FILE);
   const temp = `${target}.${randomUUID()}.tmp`;
   const payload: AcpCatalogRecord = {
     observedAt,
+    fingerprint,
     cliVersion: snapshot.cliVersion,
     tier: snapshot.tier,
     modelCount: snapshot.availableModels.length,
@@ -176,6 +212,7 @@ export function readAcpCatalog(home: string): AcpCatalogRecord | undefined {
     const tier = record(data.tier);
     return {
       observedAt: data.observedAt,
+      fingerprint: typeof data.fingerprint === 'string' ? data.fingerprint : undefined,
       cliVersion: data.cliVersion,
       tier: {
         id: typeof tier?.id === 'string' ? tier.id : null,
@@ -188,9 +225,9 @@ export function readAcpCatalog(home: string): AcpCatalogRecord | undefined {
   }
 }
 
-export function acpInventorySummary(home: string): string | undefined {
+export function acpInventorySummary(home: string, fingerprint?: string | null): string | undefined {
   const cat = readAcpCatalog(home);
-  if (!cat) return undefined;
+  if (!cat || fingerprint !== undefined && (!fingerprint || cat.fingerprint !== fingerprint)) return undefined;
   const age = Date.now() - Date.parse(cat.observedAt);
   const fresh = age >= 0 && age < ACP_CATALOG_TTL_MS;
   const tierLabel = cat.tier.name ? `, ${cat.tier.name}` : '';
@@ -487,12 +524,30 @@ export function launchAntigravityAcp(
   job: Json,
   ctx: RunContext,
   command: RouteCommand,
-  selection: { family?: string; effort?: string; availableProfiles: SeedProfile[] },
+  selection: { family?: string; effort?: string; maker?: string; availableProfiles: SeedProfile[] },
   hooks: AcpLaunchHooks,
 ): void {
   let cwd: string;
+  let projectReceipt: string | undefined;
+  let mcpServers: Array<{ name: string; command: string; args: string[]; env: [] }> = [];
   try {
     cwd = ctx.prepareWorkdir();
+    if (job.options?.toolset?.builtin === 'project') {
+      const root = fs.realpathSync(cwd);
+      projectReceipt = path.join(ctx.dir, 'project-tool-events.log');
+      mcpServers = [{
+        name: 'ac-project',
+        command: process.execPath,
+        args: [fileURLToPath(new URL('../project-mcp.ts', import.meta.url)), root, path.resolve(ctx.home), projectReceipt],
+        env: [],
+      }];
+      cwd = path.join(ctx.dir, 'project-tool-workspace');
+      fs.mkdirSync(cwd, { recursive: true });
+    } else if (job.options?.workload || job.options?.ag_receipt_qualification) {
+      // The frozen evidence is in the prompt. Keep provider workspace discovery away from the mutable checkout.
+      cwd = path.join(ctx.dir, 'group-workspace');
+      fs.mkdirSync(cwd, { recursive: true });
+    }
   } catch (error) {
     return ctx.finish('failed', { error: 'WORKDIR_FAILED: ' + String((error as Error).message).slice(0, 500) });
   }
@@ -504,7 +559,7 @@ export function launchAntigravityAcp(
   const stderrFd = fs.openSync(path.join(ctx.dir, 'stderr.log'), 'w');
   let child: ChildProcess;
   try {
-    child = spawn(command.file, acpArgs(command, 'advice'), {
+    child = spawnLocalWorker(command.file, acpArgs(command, 'advice'), {
       cwd,
       env: acpEnv(job.id),
       stdio: ['pipe', 'pipe', stderrFd],
@@ -524,16 +579,62 @@ export function launchAntigravityAcp(
   let stage = 'initialize';
   let sessionAttempts = 0;
   let promptDispatchedAt: number | undefined;
+  let firstTextAt: number | undefined;
+  let firstThoughtAt: number | undefined;
+  let terminalReplyAt: number | undefined;
+  let checkingReceipt = false;
   let sessionId: string | undefined;
   let snapshot: AcpProbeSnapshot | undefined;
   let selectedModel: string | undefined;
+  let configuredModel: string | null = null;
+  let configuredEffort: string | null = null;
+  const recordModelConfiguration = () => ctx.annotate({ model_evidence: {
+    selected_model: selectedModel ?? null, selected_effort: selectedEffort ?? null,
+    configured_model: configuredModel, configured_effort: configuredEffort,
+    served_model: null, served_effort: null,
+  } });
   let selectedEffort: string | undefined;
   let collectedText = '';
-  let tokensIn: number | null = null;
-  let tokensOut: number | null = null;
+  let outputTruncated = false;
+  let usageSamples = 0;
+  const usageKeys = ['inputTokens', 'outputTokens', 'cachedInputTokens', 'uncachedInputTokens', 'reasoningTokens'] as const;
+  const usageCounts: Partial<Record<typeof usageKeys[number], number>> = {};
+  const usageSources: Partial<Record<typeof usageKeys[number], 'update' | 'terminal'>> = {};
+  const observeUsage = (usage: Record<string, unknown> | undefined, source: 'update' | 'terminal') => {
+    if (!usage) return;
+    if (source === 'update') usageSamples++;
+    for (const key of usageKeys) {
+      const count = usage[key];
+      if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
+        usageCounts[key] = count;
+        usageSources[key] = source;
+      }
+    }
+  };
+  const execution = () => {
+    const from = (end: number | undefined, start: number | undefined) =>
+      end === undefined || start === undefined ? null : Math.round(end - start);
+    return {
+      phase: stage,
+      elapsed_ms: from(performance.now(), startedAt),
+      dispatch_ms: from(promptDispatchedAt, startedAt),
+      first_text_ms: from(firstTextAt, promptDispatchedAt),
+      first_thought_ms: from(firstThoughtAt, promptDispatchedAt),
+      terminal_reply_ms: from(terminalReplyAt, promptDispatchedAt),
+      usage_updates: usageSamples,
+      usage_sources: usageSources,
+    };
+  };
+  const usageFields = () => ({
+    tokens_in: usageCounts.inputTokens ?? null,
+    tokens_out: usageCounts.outputTokens ?? null,
+    usage_detail: { cached_input: usageCounts.cachedInputTokens, uncached_input: usageCounts.uncachedInputTokens,
+      reasoning: usageCounts.reasoningTokens, samples: usageSamples },
+  });
   let buf = '';
   let nextId = 1;
   const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+  const announcedProjectReads = new Map<string, string | null>();
 
   const sendRaw = (obj: unknown) => {
     try {
@@ -549,7 +650,7 @@ export function launchAntigravityAcp(
   };
 
   const sendCancel = () => {
-    if (!finished && sessionId) sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+    if (!finished && !checkingReceipt && sessionId) sendRaw({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
   };
 
   child.stdin?.on('error', () => {});
@@ -559,7 +660,7 @@ export function launchAntigravityAcp(
     if (a && !a.reason) {
       a.reason = 'TIMEOUT';
       sendCancel();
-      if (child.pid) killTree(child.pid);
+      stopChild(child);
     }
   }, job.timeout_ms);
 
@@ -569,6 +670,10 @@ export function launchAntigravityAcp(
     cleanup: () => {
       sendCancel();
       try { child.stdin?.end(); } catch { /* ignore */ }
+    },
+    stopFields: () => {
+      ctx.annotate({ acp_execution: execution() });
+      return usageFields();
     },
   };
   ctx.track(active);
@@ -583,6 +688,15 @@ export function launchAntigravityAcp(
     if (finished) return;
     finished = true;
     clearTimeout(timer);
+    const timing = execution();
+    ctx.annotate({ acp_execution: timing });
+    if (projectReceipt) {
+      let events: string[] = [];
+      try { events = fs.readFileSync(projectReceipt, 'utf8').trim().split(/\r?\n/); } catch { /* MCP did not record discovery */ }
+      const projectMcp = { listed: events.includes('list'), calls: events.filter(event => event === 'call').length };
+      ctx.annotate({ project_mcp: projectMcp });
+      summaryExtra = { ...summaryExtra, project_mcp: projectMcp };
+    }
     writeJobSummary(ctx.dir, {
       status,
       model: selectedModel ?? null,
@@ -590,13 +704,14 @@ export function launchAntigravityAcp(
       response_chars: collectedText.length,
       stage,
       session_attempts: sessionAttempts,
+      acp_execution: timing,
       elapsed_ms: Math.round(performance.now() - startedAt),
       ...(promptDispatchedAt === undefined ? {} : { prompt_wait_ms: Math.round(performance.now() - promptDispatchedAt) }),
       ...summaryExtra,
     });
     try { child.stdin?.end(); } catch { /* ignore */ }
-    if (child.pid) killTree(child.pid);
-    ctx.finish(status, fields, reply);
+    stopChild(child);
+    ctx.finish(status, { ...usageFields(), ...fields }, reply);
   };
 
   const failBeforePrompt = (errorMsg: string) => {
@@ -612,6 +727,14 @@ export function launchAntigravityAcp(
       const toolCall = record(params?.toolCall);
       const toolCallId = typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : '';
       const options = Array.isArray(params?.options) ? params.options : [];
+      // The ACP worker announces the actual registered tool name before asking permission.
+      // Display titles and model arguments are never authority to approve a call.
+      const announced = announcedProjectReads.get(toolCallId);
+      if (projectReceipt && sessionId && params?.sessionId === sessionId && announced && toolCall?.name === announced) {
+        announcedProjectReads.set(toolCallId, null);
+        const allow = options.map(record).find(o => o?.kind === 'allow_once' && typeof o.optionId === 'string');
+        if (allow) return sendRaw({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'selected', optionId: allow.optionId } } });
+      }
       if (!toolCallId.startsWith('interaction_')) {
         const reject = options.map(record).find(o => o?.kind === 'reject_once' && typeof o.optionId === 'string');
         if (reject) {
@@ -631,47 +754,65 @@ export function launchAntigravityAcp(
     if (msg.method !== 'session/update') return;
     const params = record(msg.params);
     const update = record(params?.update);
-    if (!update) return;
-    if (update.sessionUpdate === 'agent_message_chunk') {
+    if (!update || params?.sessionId !== sessionId || promptDispatchedAt === undefined) return;
+    if (update.sessionUpdate === 'config_option_update') {
+      const options = parseConfigOptions(update.configOptions);
+      configuredModel = options.find(item => item.id === 'model')?.currentValue ?? configuredModel;
+      configuredEffort = options.find(item => item.id === 'thought_level')?.currentValue ?? configuredEffort;
+      recordModelConfiguration();
+    } else if (projectReceipt && promptDispatchedAt !== undefined && sessionId && params?.sessionId === sessionId &&
+        update.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string' && update.toolCallId.length > 0 &&
+        !announcedProjectReads.has(update.toolCallId) && typeof update.name === 'string' && PROJECT_MCP_READ_TOOLS.has(update.name)) {
+      announcedProjectReads.set(update.toolCallId, update.name);
+    } else if (update.sessionUpdate === 'agent_message_chunk') {
       const content = record(update.content);
       if (content?.type === 'text' && typeof content.text === 'string') {
+        if (content.text.length) {
+          firstTextAt ??= performance.now();
+          ctx.markPhase?.('first_output_at');
+        }
         const remaining = Math.max(0, MAX_RESPONSE_CHARS - collectedText.length);
+        if (content.text.length > remaining) outputTruncated = true;
         if (remaining > 0) collectedText += content.text.slice(0, remaining);
       }
+    } else if (update.sessionUpdate === 'agent_thought_chunk') {
+      const content = record(update.content);
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text.length) firstThoughtAt ??= performance.now();
     } else if (update.sessionUpdate === 'usage_update') {
-      const usage = record(update.usage);
-      if (Number.isInteger(usage?.inputTokens)) tokensIn = usage!.inputTokens as number;
-      if (Number.isInteger(usage?.outputTokens)) tokensOut = usage!.outputTokens as number;
+      observeUsage(record(update.usage), 'update');
     }
   };
 
   const runPrompt = () => {
     if (finished || active.reason || ctx.active() !== active || performance.now() >= deadline) return;
+    recordModelConfiguration();
     promptDispatchedAt = performance.now();
+    ctx.markPhase?.('provider_request_at');
     request('session/prompt', { sessionId, prompt: [{ type: 'text', text: job.prompt }] }, msg => {
+      terminalReplyAt = performance.now();
+      ctx.markPhase?.('provider_reply_at');
+      // Model and effort from session configuration describe the attempted variant.
+      const activeModel = selectedModel ?? snapshot?.currentModel ?? null;
+      const attemptedModel = activeModel && selectedEffort && !activeModel.endsWith(`-${selectedEffort}`)
+        ? `${activeModel}-${selectedEffort}` : activeModel;
       const err = record(msg.error);
       if (err) {
         const errMsg = String(err.message ?? 'ACP prompt error');
-        const activeModel = selectedModel ?? snapshot?.currentModel ?? null;
-        const reportedModel = activeModel && selectedEffort && !activeModel.endsWith(`-${selectedEffort}`)
-          ? `${activeModel}-${selectedEffort}` : activeModel;
 
         if (QUOTA_ERROR_RE.test(errMsg)) {
-          const classified = hooks.classifyQuotaFailure(job, ctx, errMsg, reportedModel);
-          return finalize('failed', { exit_code: 1, error: classified.error, reported_model: reportedModel }, classified.reply, { error: classified.error });
+          const classified = hooks.classifyQuotaFailure(job, ctx, errMsg, attemptedModel);
+          return finalize('failed', { exit_code: 1, error: classified.error }, classified.reply, { error: classified.error });
         }
-        if (ENTITLEMENT_ERROR_PATTERN.test(errMsg) && reportedModel) {
-          ctx.store.markModelUnentitled('antigravity', reportedModel, errMsg.slice(0, 200));
+        if (ENTITLEMENT_ERROR_PATTERN.test(errMsg) && attemptedModel) {
+          ctx.store.markModelUnentitled('antigravity', attemptedModel, errMsg.slice(0, 200));
         }
         const fullErr = `ACP_ERROR: ${errMsg.slice(0, 400)}`;
-        return finalize('failed', { exit_code: 1, error: fullErr, reported_model: reportedModel }, undefined, { error: fullErr });
+        return finalize('failed', { exit_code: 1, error: fullErr }, undefined, { error: fullErr });
       }
 
       const res = record(msg.result);
       const stopReason = typeof res?.stopReason === 'string' ? res.stopReason : null;
-      const usage = record(res?.usage);
-      if (Number.isInteger(usage?.inputTokens)) tokensIn = usage!.inputTokens as number;
-      if (Number.isInteger(usage?.outputTokens)) tokensOut = usage!.outputTokens as number;
+      observeUsage(record(res?.usage), 'terminal');
 
       if (sessionId) sendRaw({ jsonrpc: '2.0', id: nextId++, method: 'session/close', params: { sessionId } });
 
@@ -682,37 +823,86 @@ export function launchAntigravityAcp(
         return finalize('needs_review', { exit_code: 0, error: errText }, undefined, { stopReason, error: errText });
       }
 
-      const activeModel = selectedModel ?? snapshot?.currentModel ?? null;
-      const reportedModel = activeModel && selectedEffort && !activeModel.endsWith(`-${selectedEffort}`)
-        ? `${activeModel}-${selectedEffort}` : activeModel;
-      const family = hooks.vendor(reportedModel);
+      // ACP can deliver a provider refusal as an assistant message followed by a normal end-turn.
+      const reply = collectedText.trim();
+      if (isAntigravityQuotaNotice(reply)) {
+        const classified = hooks.classifyQuotaFailure(job, ctx, reply, attemptedModel);
+        return finalize('failed', { exit_code: 1, error: classified.error },
+          classified.reply, { stopReason, error: classified.error });
+      }
+      const family = hooks.vendor(attemptedModel);
       if (family) ctx.annotate({ effective_family: family });
-      if (reportedModel) ctx.store.markModelValidated('antigravity', reportedModel);
+      if (attemptedModel) ctx.store.markModelValidated('antigravity', attemptedModel);
 
-      return finalize(
-        'completed',
-        {
-          exit_code: 0,
-          result: collectedText,
-          reported_model: reportedModel,
-          tokens_in: tokensIn,
-          tokens_out: tokensOut,
-        },
-        undefined,
-        { stopReason, reported_model: reportedModel },
-      );
+      const result = { exit_code: 0, result: collectedText, result_truncated: outputTruncated };
+      const root = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+      const id = sessionId ?? '';
+      const schema = antigravityReceiptSchema(snapshot?.cliVersion) ?? hooks.receiptSchema;
+      const qualifies = schema === 1 && stopReason === 'end_turn' && !outputTruncated;
+      const preview = qualifies ? inspectAntigravityReceipt(root, id, job.prompt, collectedText)
+        : { reason: outputTruncated ? 'truncated_answer' : stopReason !== 'end_turn' ? 'incomplete_turn' : 'unsupported_cli_version' };
+      const complete = (receipt: typeof preview) => {
+        if (finished || ctx.active() !== active) return;
+        const evidence = 'source' in receipt
+          ? { served_model: receipt.model, served_effort: receipt.effort, source: receipt.source, response_step: receipt.step, schema: receipt.schema }
+          : { served_model: null, served_effort: null, reason: receipt.reason };
+        ctx.annotate({ model_evidence: {
+          selected_model: selectedModel ?? null, selected_effort: selectedEffort ?? null,
+          configured_model: configuredModel, configured_effort: configuredEffort, ...evidence,
+        } });
+        finalize('completed', { ...result, reported_model: evidence.served_model, reported_effort: evidence.served_effort },
+          undefined, { stopReason, ...evidence });
+      };
+      if ('source' in preview || !qualifies || !collectedText.trim()) return complete(preview);
+
+      // Save the answer before waiting on the client's independent SQLite and transcript flush.
+      checkingReceipt = true;
+      clearTimeout(timer);
+      ctx.store.updateJob(job.id, { result: collectedText, result_truncated: outputTruncated });
+      void waitForAntigravityReceipt(root, id, job.prompt, collectedText, () => ctx.active() === active, preview)
+        .then(complete, () => complete({ reason: 'unreadable_session_records' }));
     });
   };
 
-  const applyConfigAndPrompt = (snap: AcpProbeSnapshot) => {
-    const resolved = resolveTargetModelAndEffort(job, snap, selection);
+  const applyConfigAndPrompt = (snap: AcpProbeSnapshot, rejected?: string) => {
+    let resolved = resolveTargetModelAndEffort(job, snap, selection);
+    const requested = { model: job.model ?? selection.family ?? null, effort: selection.effort ?? job.effort ?? null };
+    const allowFallback = job.options?.advice_model_fallback && !job.options?.review_for && job.trigger !== 'auto_review';
+    let substituted = false;
+    if (allowFallback) {
+      const canUseMax = job.req_eff === 'max' || ['xhigh', 'max', 'ultra'].includes(requested.effort ?? '');
+      const effort = requested.effort && snap.thoughtLevels.length
+        ? compatibleEffort(snap.thoughtLevels, requested.effort, canUseMax) : undefined;
+      const replacementEffort = effort && effort !== requested.effort ? effort : undefined;
+      if (resolved.error || (replacementEffort && !resolved.effort)) {
+        const missingModel = resolved.error;
+        const reason = missingModel ?? `Antigravity ACP does not offer effort ${requested.effort}`;
+        const replacement = resolveTargetModelAndEffort(
+          { ...job, ...(missingModel ? { model: null } : replacementEffort && typeof job.model === 'string'
+            ? { model: splitAcpModelId(job.model).family } : {}), ...(replacementEffort ? { effort: replacementEffort } : {}) },
+          snap,
+          { ...selection, ...(missingModel ? { family: undefined } : {}), ...(replacementEffort ? { effort: replacementEffort } : {}) },
+        );
+        if (!replacement.error && (replacement.model || replacement.effort) &&
+            (replacement.effort || !requested.effort || !snap.thoughtLevels.length)) {
+          resolved = replacement;
+          substituted = true;
+          ctx.annotate({ dispatch_selection_fallback: { reason: rejected ?? reason, requested,
+            used: { model: resolved.model ?? snap.currentModel ?? null, effort: resolved.effort ?? snap.currentEffort ?? null } } });
+        }
+      }
+    }
     if (resolved.error) return failBeforePrompt(resolved.error);
+    if (requested.effort && !resolved.effort && snap.thoughtLevels.length)
+      return failBeforePrompt(`MODEL_UNAVAILABLE: Antigravity ACP has no compatible effort for ${requested.effort}`);
     selectedModel = resolved.model ?? snap.currentModel ?? undefined;
+    if (selection.maker && hooks.vendor(selectedModel) !== selection.maker)
+      return failBeforePrompt(`MODEL_UNAVAILABLE: Antigravity ACP could not select an eligible ${selection.maker} model`);
     selectedEffort = resolved.effort ?? snap.currentEffort ?? undefined;
 
     const steps: Array<{ configId: string; value: string }> = [];
-    const targetMode = snap.modes.includes('plan') ? 'plan' : 'default';
-    steps.push({ configId: 'mode', value: targetMode });
+    if (!snap.modes.includes('plan')) return failBeforePrompt('ACP_BEFORE_SUBMISSION: read-only plan mode is unavailable');
+    steps.push({ configId: 'mode', value: 'plan' });
     if (resolved.model && resolved.model !== snap.currentModel) {
       steps.push({ configId: 'model', value: resolved.model });
     }
@@ -720,14 +910,40 @@ export function launchAntigravityAcp(
       steps.push({ configId: 'thought_level', value: resolved.effort });
     }
 
+    let current = snap;
+    configuredModel = snap.currentModel;
+    configuredEffort = snap.currentEffort;
     const runNextStep = (idx: number) => {
       if (idx >= steps.length) return runPrompt();
       const step = steps[idx];
       request('session/set_config_option', { sessionId, configId: step.configId, value: step.value }, msg => {
         const err = record(msg.error);
         if (err) {
-          return failBeforePrompt(`ACP_BEFORE_SUBMISSION: failed setting ${step.configId}=${step.value}: ${String(err.message ?? 'error')}`);
+          const message = String(err.message ?? 'error');
+          const reason = `ACP_BEFORE_SUBMISSION: failed setting ${step.configId}=${step.value}: ${message}`;
+          if (allowFallback && !rejected && !substituted && /\b(unavailable|not available|unsupported|not supported|not found)\b/i.test(message)) {
+            if (step.configId === 'model' && current.modelOptions.some(model => model !== step.value)) {
+              return applyConfigAndPrompt({ ...current,
+                modelOptions: current.modelOptions.filter(model => model !== step.value),
+                availableModels: current.availableModels.filter(model => model.modelId !== step.value),
+              }, `Antigravity ACP refused model ${step.value} before dispatch`);
+            }
+            if (step.configId === 'thought_level' && current.thoughtLevels.some(level => level !== step.value)) {
+              return applyConfigAndPrompt({ ...current, thoughtLevels: current.thoughtLevels.filter(level => level !== step.value) }, `Antigravity ACP refused effort ${step.value} before dispatch`);
+            }
+          }
+          return failBeforePrompt(reason);
         }
+        const acknowledged = parseConfigOptions(record(msg.result)?.configOptions);
+        const actual = acknowledged.find(item => item.id === step.configId)?.currentValue;
+        if (actual !== undefined && actual !== step.value)
+          return failBeforePrompt(`MODEL_UNAVAILABLE: Antigravity acknowledged a different value for ${step.configId}`);
+        configuredModel = acknowledged.find(item => item.id === 'model')?.currentValue
+          ?? (step.configId === 'model' ? null : configuredModel);
+        configuredEffort = acknowledged.find(item => item.id === 'thought_level')?.currentValue
+          ?? (step.configId === 'thought_level' ? null : configuredEffort);
+        if (step.configId === 'model') current = { ...current, currentModel: step.value };
+        if (step.configId === 'thought_level') current = { ...current, currentEffort: step.value };
         runNextStep(idx + 1);
       });
     };
@@ -766,7 +982,7 @@ export function launchAntigravityAcp(
   child.on('close', code => {
     clearTimeout(timer);
     try { fs.closeSync(stderrFd); } catch { /* ignore */ }
-    if (finished || ctx.active() !== active) return;
+    if (finished || checkingReceipt || ctx.active() !== active) return;
     if (promptDispatchedAt === undefined) {
       const status = active.reason === 'CANCELLED' ? 'cancelled' : 'failed';
       const errText = `${active.reason ?? 'ACP_BEFORE_SUBMISSION'}: exited (${code ?? 'null'})`;
@@ -780,7 +996,7 @@ export function launchAntigravityAcp(
   const openSession = () => {
     if (finished || active.reason || promptDispatchedAt !== undefined || performance.now() >= deadline) return;
     sessionAttempts++;
-    request('session/new', { cwd, mcpServers: [] }, sessMsg => {
+    request('session/new', { cwd, mcpServers }, sessMsg => {
       if (finished || active.reason) return;
       const error = record(sessMsg.error);
       if (error) {
@@ -791,6 +1007,9 @@ export function launchAntigravityAcp(
       if (typeof parsed === 'string') return failBeforePrompt(`ACP_BEFORE_SUBMISSION: ${parsed}`);
       sessionId = String(record(sessMsg.result)!.sessionId);
       snapshot = parsed;
+      if (hooks.qualifiedVersion && parsed.cliVersion !== hooks.qualifiedVersion)
+        return failBeforePrompt('ACP_BEFORE_SUBMISSION: Antigravity version changed after executable qualification');
+      ctx.markPhase?.('session_ready_at');
       applyConfigAndPrompt(parsed);
     });
   };

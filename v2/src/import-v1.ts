@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Store, Json } from './store.ts';
+import { backfillMemoryIndex } from './recall.ts';
 
 /** v1 task statuses mapped to v2. Unknown values become 'open' and are counted. */
 const STATUS: Record<string, string> = {
@@ -52,8 +53,9 @@ export function importV1(v1Home: string, store: Store): ImportReport {
       const projects = new Set<string>();
       for (const p of records('project')) {
         let root = str(p.root) ? path.resolve(p.root) : null;
-        if (root && roots.has(root)) { report.notes.push(`project ${p.id} shares root ${root}; imported without root`); root = null; }
-        if (root) roots.add(root);
+        const rootKey = root && process.platform === 'win32' ? root.toLowerCase() : root;
+        if (rootKey && roots.has(rootKey)) { report.notes.push(`project ${p.id} shares root ${root}; imported without root`); root = null; }
+        if (root && rootKey) roots.add(rootKey);
         db.prepare('INSERT INTO projects(id,name,objective,root,next_action,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')
           .run(p.id, p.name ?? p.id, p.objective ?? '', root, null, p.created_at, p.created_at);
         projects.add(p.id); count('project');
@@ -81,8 +83,11 @@ export function importV1(v1Home: string, store: Store): ImportReport {
       const v1Artifacts = path.join(v1Home, 'artifacts'), v2Artifacts = path.join(store.home, 'artifacts');
       for (const a of records('artifact')) {
         if (!projects.has(a.project_id)) { skip('artifact'); continue; }
+        if (typeof a.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(a.sha256)) {
+          skip('artifact'); report.notes.push(`artifact ${a.id} has an invalid SHA-256 identifier`); continue;
+        }
         const source = path.join(v1Artifacts, a.sha256), target = path.join(v2Artifacts, a.sha256);
-        if (fs.existsSync(source) && !fs.existsSync(target)) fs.copyFileSync(source, target);
+        if (fs.lstatSync(source, { throwIfNoEntry: false })?.isFile() && !fs.existsSync(target)) fs.copyFileSync(source, target);
         if (!fs.existsSync(target)) report.notes.push(`artifact ${a.id} content missing in v1`);
         db.prepare('INSERT INTO artifacts(id,project_id,actor_id,name,kind,sha256,bytes,created_at) VALUES(?,?,?,?,?,?,?,?)')
           .run(a.id, a.project_id, a.actor_id ?? 'unknown', a.name ?? a.id, a.kind ?? 'text', a.sha256, a.bytes ?? 0, a.created_at);
@@ -120,6 +125,7 @@ export function importV1(v1Home: string, store: Store): ImportReport {
       for (const [kind, table] of [['p', 'projects'], ['a', 'artifacts']] as const)
         db.prepare(`INSERT INTO short_ids(kind,num,id) SELECT ?, (SELECT COALESCE(MAX(num),0) FROM short_ids WHERE kind=?) + row_number() OVER (ORDER BY created_at, id), id
           FROM ${table} WHERE id NOT IN (SELECT id FROM short_ids)`).run(kind, kind);
+      backfillMemoryIndex(db);
     });
     report.notes.push('Jobs, delegations, reviews, routing and service-issue records were not imported; v1 keeps them.');
     return report;

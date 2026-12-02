@@ -24,7 +24,12 @@ test('the tracked test fixtures are skipped, and each allowlisted hash is still 
     assert.equal(containsCredentialMaterial(text, none), true, `${name} no longer holds a credential-shaped fixture`);
     assert.equal(containsCredentialMaterial(text), false, `${name} holds a credential-shaped value that is not allowlisted`);
   }
-  assert.equal(KNOWN_TEST_CREDENTIAL_SHA256.size, 2);
+  const googleFixture = /process\.env\.GOOGLE_API_KEY = '([^']+)' \+ '([^']+)'/.exec(source('antigravity-acp.test.ts'))!;
+  const value = googleFixture[1] + googleFixture[2];
+  assert.equal(containsCredentialMaterial(value, none), true);
+  assert.equal(containsCredentialMaterial(value), false);
+  assert.equal(containsCredentialMaterial(value.slice(0, -1) + 'X'), true);
+  assert.equal(KNOWN_TEST_CREDENTIAL_SHA256.size, 3);
   // A staged diff that quotes both tests is what blocked the nightly cloud backup.
   const diff = ['+++ b/v2/test/host-audit.test.ts', ...source('host-audit.test.ts').split('\n').map(l => `+${l}`),
     '+++ b/v2/test/ops.test.ts', ...source('ops.test.ts').split('\n').map(l => `+${l}`)].join('\n');

@@ -6,6 +6,8 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { antigravity } from '../src/adapters/antigravity.ts';
 import { claude } from '../src/adapters/claude.ts';
+import { allAdapters } from '../src/adapters/registry.ts';
+import type { ModelDiscoveries } from '../src/adapters/types.ts';
 import { Prober } from '../src/prober.ts';
 import { Store } from './fixtures/service.ts';
 
@@ -101,4 +103,61 @@ test('Antigravity checks an overdue catalog when the verified route becomes idle
   t.mock.timers.setTime(at + 62 * 60 * 1000);
   await prober.refreshModelCatalogs();
   assert.equal(store.modelDiscoveryState('antigravity')?.last_attempt_at, refreshed);
+});
+
+test('the shared model refresh schedules every route and retries incomplete API inventory', async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const { home, store } = fixture(t);
+  const routes = allAdapters();
+  const calls = new Map<string, number>();
+  let partial = false;
+  for (const platform of routes) {
+    const id = platform.capabilities.id;
+    store.recordProbe(platform.capabilities, { state: 'verified' });
+    assert.ok(platform.discover);
+    if (platform.observeUsage) t.mock.method(platform as typeof platform & { observeUsage: NonNullable<typeof platform.observeUsage> },
+      'observeUsage', async () => undefined);
+    t.mock.method(platform as typeof platform & { discover: NonNullable<typeof platform.discover> }, 'discover', async () => {
+      calls.set(id, (calls.get(id) ?? 0) + 1);
+      const rows: ModelDiscoveries = [{ model: id + '-current', efforts: ['medium'], state: 'verified', source: 'registry' }];
+      rows.completeSources = ['registry'];
+      if (partial && id === 'openai-api') {
+        rows.length = 0;
+        rows.warning = 'One provider metadata page was unavailable';
+      }
+      return rows;
+    });
+  }
+  const prober = new Prober(store, home, {}, { cliModelHome: home, schedule: false });
+  t.after(() => prober.stop());
+  await prober.refreshModelCatalogs();
+  assert.deepEqual([...calls.keys()].sort(), routes.map(route => route.capabilities.id).sort());
+  const openAI = () => calls.get('openai-api');
+  const gemini = () => calls.get('gemini-api');
+  const observed = () => store.modelDiscoveryState('openai-api');
+  await prober.refreshModelCatalogs();
+  assert.equal(openAI(), 1);
+  assert.equal(gemini(), 1);
+
+  partial = true;
+  store.db.prepare("UPDATE platform_state SET last_update_result='running' WHERE adapter_id='gemini-api'").run();
+  t.mock.timers.setTime(start + 24 * 60 * 60 * 1000);
+  await prober.refreshModelCatalogs();
+  assert.equal(openAI(), 2);
+  assert.equal(gemini(), 1);
+  store.db.prepare("UPDATE platform_state SET last_update_result=NULL WHERE adapter_id='gemini-api'").run();
+  assert.match(observed()?.error, /metadata page/);
+  assert.equal(store.routeModels('openai-api').find(row => row.model === 'openai-api-current')?.miss_count, 0);
+
+  t.mock.timers.setTime(start + (24 * 60 + 29) * 60 * 1000);
+  await prober.refreshModelCatalogs();
+  assert.equal(openAI(), 2);
+  assert.equal(gemini(), 2);
+  partial = false;
+  t.mock.timers.setTime(start + (24 * 60 + 30) * 60 * 1000);
+  await prober.refreshModelCatalogs();
+  assert.equal(openAI(), 3);
+  assert.equal(gemini(), 2);
+  assert.equal(observed()?.error, null);
 });

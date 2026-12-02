@@ -10,6 +10,7 @@ import { Store, type Actor } from './fixtures/service.ts';
 import { adapter } from '../src/adapters/registry.ts';
 import { SCHEMA_VERSION } from '../src/schema.ts';
 import { consultStats } from '../src/ops.ts';
+import { SAVED_DIFF_LIMIT, prepareSavedDiff } from '../src/saved-diff.ts';
 
 function fixture(t: any, verified = ['claude', 'codex', 'openai-api', 'antigravity']) {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ac2-p5a-'));
@@ -51,12 +52,31 @@ test('moving a cross-review task to rev queues one review on another model famil
   const job = f.job(review);
   assert.equal(job.route, 'codex', 'claude-desktop is anthropic: the idle openai route first in registry order');
   assert.deepEqual([job.mode, job.created_by, job.wake_depth, job.trigger, job.req_intent, job.req_eff, job.options.proto, job.task_id],
-    ['advice', 'agent-commons', 1, 'auto_review', 'review', 'high', 'air', f.store.jobByRef(review).task_id]);
+    ['advice', 'agent-commons', 1, 'auto_review', 'review', 'med', 'air', f.store.jobByRef(review).task_id]);
   assert.deepEqual(job.options.ctx, [`task:${task}`, `art:${f.store.handleOf('a', f.store.jobByRef(edit.id).options.diff_artifact)}`]);
   assert.equal(job.options.review_for, 'claude-desktop');
   // A task without the policy gets nothing.
   const plain = f.tx('@air1\n#0 tnew "No policy"\n#1 tclm t=#0 v=1').handles['0'].split('@')[0];
   assert.doesNotMatch(f.tx(`@air1\n#0 tupd t=${plain} v=2 st=rev`).air, /review=/);
+});
+
+test('partial saved diff is named and bounded in automatic review', t => {
+  const f = fixture(t);
+  const task = f.tx('@air1\n#0 tnew rev_pol=cross "Review oversized evidence"\n#1 tclm t=#0 v=1').handles['0'].split('@')[0];
+  const edit = f.call('job_submit', { project_id: 'p1', task_id: task, mode: 'edit', prompt: 'edit', operation_id: randomUUID() }).job;
+  f.store.updateJob(edit.id, { base_revision: 'a'.repeat(40) });
+  const small = 'diff --git a/x b/x\n+first\n';
+  const large = 'diff --git a/y b/y\n+' + '•'.repeat(SAVED_DIFF_LIMIT / 2) + '\n';
+  const prepared = prepareSavedDiff(small + large);
+  assert.equal(prepared.patch, small);
+  assert.equal(prepared.omittedCount, 1);
+  assert.equal(prepareSavedDiff('x'.repeat(SAVED_DIFF_LIMIT)).truncated, false);
+  assert(!prepareSavedDiff(large).patch.includes('\uFFFD'));
+  f.store.attachDiff(edit.id, small + large, '+2 -0 (2f)');
+  const review = /review=(j\d+)/.exec(f.tx(`@air1\n#0 tupd t=${task} v=2 st=rev`).air)![1];
+  assert.match(f.job(review).prompt, /Diff evidence is incomplete/);
+  assert.match(f.job(review).prompt, /Sections omitted or only partly included at capture: 1/);
+  assert.match(f.job(review).prompt, /base a{40}/);
 });
 
 test('the review cap, a missing route and paid routes never block the move itself', t => {

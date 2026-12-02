@@ -76,15 +76,33 @@ if (-not (Test-Path $modules)) {
 
 if (-not $SkipTests) {
   Step '2. Tests'
+  $oldWorkerSupervisor = $env:AC_WINDOWS_SUPERVISOR
+  $workerTestDir = $null
   Push-Location $SourceRoot
   try {
+    if ($IsWindows) {
+      $scratchRoot = if ($env:CODEX_TEMP_ROOT) { $env:CODEX_TEMP_ROOT } else { [IO.Path]::GetTempPath() }
+      $scratchRoot = (Resolve-Path -LiteralPath $scratchRoot).Path
+      $workerTestDir = Join-Path $scratchRoot ('ac-worker-tests-' + [guid]::NewGuid().ToString('N'))
+      $env:AC_WINDOWS_SUPERVISOR = & (Join-Path $PSScriptRoot 'Build-WorkerSupervisor.ps1') -OutputDirectory $workerTestDir
+    }
     & (Join-Path $SourceRoot 'node_modules\.bin\tsc.cmd') -p v2/tsconfig.json
     if ($LASTEXITCODE) { throw "tsc failed ($LASTEXITCODE)" }
     & $node --disable-warning=ExperimentalWarning (Join-Path $SourceRoot 'v2\scripts\check-invariants.ts')
     if ($LASTEXITCODE) { throw "v2 invariant checks failed ($LASTEXITCODE)" }
     & $node --disable-warning=ExperimentalWarning --test (Get-ChildItem v2/test -Filter '*.test.ts' | ForEach-Object FullName)
     if ($LASTEXITCODE) { throw "v2 tests failed ($LASTEXITCODE)" }
-  } finally { Pop-Location }
+  } finally {
+    $env:AC_WINDOWS_SUPERVISOR = $oldWorkerSupervisor
+    Pop-Location
+    if ($workerTestDir -and (Test-Path -LiteralPath $workerTestDir)) {
+      $resolved = (Resolve-Path -LiteralPath $workerTestDir).Path
+      if (!$resolved.StartsWith($scratchRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsafe supervisor test cleanup path $resolved"
+      }
+      Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+  }
   $done += 'tests passed'
 } else { $done += "tests skipped ($($SkipReason.Trim()))" }
 

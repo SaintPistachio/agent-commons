@@ -40,7 +40,18 @@ export interface TurnRecord {
   cost_usd?: string | null;
   tokens_in?: number | null;
   tokens_out?: number | null;
+  usage_detail?: ReturnType<typeof replyUsage>['usage_detail'];
   calls?: string[];
+}
+
+function combinedUsage(turns: TurnRecord[]) {
+  const contributing = turns.filter(turn => !['blocked', 'not_submitted', 'helper:blocked'].includes(turn.status));
+  const keys = ['cached_input', 'cache_write_input', 'uncached_input', 'reasoning', 'output_excluding_reasoning'] as const;
+  return Object.fromEntries(keys.map(key => {
+    const values = contributing.map(turn => turn.usage_detail?.[key]);
+    return [key, values.length && values.every(value => typeof value === 'number')
+      ? values.reduce<number>((sum, value) => sum + (value ?? 0), 0) : null];
+  }));
 }
 
 const INSTRUCTIONS = (root: string, tools: string[], maxTurns: number) =>
@@ -78,6 +89,7 @@ export function launchToolLoop(job: Json, ctx: RunContext, helper: RouteCommand)
       cost_usd: turns.length ? (known.length ? fromMicro(known.reduce((a, b) => a + b, 0)) : null) : null,
       tokens_in: sum('tokens_in'),
       tokens_out: sum('tokens_out'),
+      usage_detail: combinedUsage(turns),
       turns: turns.length,
     };
   };
@@ -142,7 +154,7 @@ export function launchToolLoop(job: Json, ctx: RunContext, helper: RouteCommand)
       if (left < MIN_TURN_MICRO) return { status: 'failed', fields: { error: `BUDGET_SPENT: $${fromMicro(Math.max(0, left))} of $${o.max_cost_usd} left before turn ${n}` } };
       // Admission needs cost evidence under five minutes old; refreshing it is a read-only account call.
       const hostPid = host.pid ?? null;
-      const costs = await helperCall(helper, ['refresh-costs'], 120000, c => {
+      const costs = await helperCall(helper, ['refresh-costs', '--ac-job'], 120000, c => {
         active.child = c;
         if (current()) try { ctx.store.updateJob(job.id, { pid: c?.pid ?? hostPid }); } catch { /* best effort */ }
       });
@@ -163,14 +175,18 @@ export function launchToolLoop(job: Json, ctx: RunContext, helper: RouteCommand)
       const out = fs.openSync(replyFile, 'w');
       let child: ChildProcess;
       try {
-        child = spawn(helper.file, [...(helper.prefix ?? []), 'invoke', '--request', requestFile],
+        child = spawn(helper.file, [...(helper.prefix ?? []), 'invoke', '--request', requestFile, '--ac-job'],
           { cwd: helper.cwd, env: helperEnv(), stdio: ['ignore', out, log ?? 'ignore'], windowsHide: true, detached: process.platform !== 'win32' });
       } catch (error) {
         fs.closeSync(out); turn.status = 'not_submitted';
         return { status: 'failed', fields: { error: 'SPAWN_FAILED_BEFORE_SUBMISSION: ' + String((error as Error).message).slice(0, 300) } };
       }
       inFlight = true; active.child = child;
-      if (child.pid) ctx.store.updateJob(job.id, { pid: child.pid });
+      if (child.pid) {
+        ctx.markPhase?.('worker_started_at');
+        ctx.markPhase?.('worker_handoff_at');
+        ctx.store.updateJob(job.id, { pid: child.pid });
+      }
       const code = await new Promise<number | null>(resolve => { child.on('error', () => {}); child.on('close', resolve); });
       active.child = undefined;
       try { fs.closeSync(out); } catch { /* closed */ }
@@ -179,7 +195,7 @@ export function launchToolLoop(job: Json, ctx: RunContext, helper: RouteCommand)
       let reply: Json | null = null;
       try { reply = JSON.parse(fs.readFileSync(replyFile, 'utf8')); } catch { /* unclear below */ }
       const usage = replyUsage(reply ?? {});
-      Object.assign(turn, { helper_job_id: reply?.job_id ?? null, cost_usd: reply?.cost_usd ?? null, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out });
+      Object.assign(turn, { helper_job_id: reply?.job_id ?? null, cost_usd: reply?.cost_usd ?? null, tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, usage_detail: usage.usage_detail });
       if (reply?.status === 'blocked' && !reply.job_id) {
         inFlight = false;
         turn.status = 'blocked'; turn.cost_usd = null;
@@ -256,6 +272,7 @@ export async function reconcileToolLoop(job: Json, ctx: ReconcileContext, helper
     const usage = replyUsage(reply);
     if (usage.tokens_in !== null) turn.tokens_in = usage.tokens_in;
     if (usage.tokens_out !== null) turn.tokens_out = usage.tokens_out;
+    if (Object.values(usage.usage_detail).some(value => value !== null)) turn.usage_detail = usage.usage_detail;
   }
   const known = turns.map(t => toMicro(t.cost_usd)).filter((c): c is number => c !== null);
   const sum = (k: 'tokens_in' | 'tokens_out') =>
@@ -267,6 +284,7 @@ export async function reconcileToolLoop(job: Json, ctx: ReconcileContext, helper
     cost_usd: known.length ? fromMicro(known.reduce((a, b) => a + b, 0)) : null,
     tokens_in: sum('tokens_in'),
     tokens_out: sum('tokens_out'),
+    usage_detail: combinedUsage(turns),
     turns: turns.length,
     error: unresolved ? 'SERVICE_STOPPED_DURING_JOB'
       : `SERVICE_STOPPED_DURING_TOOL_LOOP: ${turns.length} turn(s) recorded (${turns.map(t => `t${t.n}:${t.status}`).join(',')}); never resumed`,

@@ -1,16 +1,18 @@
-/** codex: the Codex CLI on the user's ChatGPT subscription, in Codex's own sandbox, with no user config. */
+/** codex: the Codex CLI on the user's ChatGPT subscription, in Codex's own sandbox with isolated configuration. */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { parse as parseToml } from 'smol-toml';
 import type { Json } from '../store.ts';
-import { profileGrid, type ModelDiscoveries, type PlatformAdapter, type ProbeContext, type RouteCommand, type RunContext, type UsageDiagnostic, type UsageSnapshot } from './types.ts';
+import { profileGrid, type Active, type ModelDiscoveries, type PlatformAdapter, type ProbeContext, type RouteCommand, type RunContext, type UsageDiagnostic, type UsageSnapshot } from './types.ts';
 import { helperEnv, killTree, launchCli, runCapture } from './shared.ts';
 import { cliCommand, directoryEntries, launchSelectedCli, pathCopies, registryUpstream, resolveCli, retainNativeCli, retainedCliPath, runOfficialUpdater, sameCliPath, versionedCopies, type CliRoute } from './cli-freshness.ts';
 import { catalogDiscoveries, catalogSelectionStatus, chooseCodexModel, cliEfforts, codexLine, queuedCliSelection, readCodexModels } from './cli-models.ts';
 import { codexLimits, codexUsageInventoryComplete, parseCodexAppServerRateLimits, parseCodexResetCredits } from './codex-limits.ts';
+import { codexReceipt } from './codex-receipt.ts';
 import { codexToolsetArgs } from '../tool-hub.ts';
 import { ENTITLEMENT_ERROR_PATTERN, estimateExpectedCostUsd, modelPricing } from './model-pricing.ts';
 
@@ -59,19 +61,27 @@ async function knownCopies(): Promise<Array<{ path: string; source: string }>> {
 export function resolveCodex(ctx: ProbeContext) { return resolveCli(cli, ctx); }
 
 /** Codex: the answer is the last-message file; JSON events give turn count and any error (such as a usage limit). */
-function complete(job: Json, ctx: RunContext, cwd: string, code: number | null, reason?: string): void {
+function complete(job: Json, ctx: RunContext, cwd: string, code: number | null, reason?: string, receipt?: ReturnType<typeof codexReceipt>): void {
   const changed = job.mode === 'edit' ? ctx.changedFiles(cwd) : [];
   let turns = 0, eventError: string | null = null, tokensIn: number | null = null, tokensOut: number | null = null;
+  let cachedIn = 0, cachedTurns = 0, reasoning = 0, reasoningTurns = 0, inputTurns = 0, outputTurns = 0;
+  const reportedModels = new Set<string>();
   const limitEvents: Json[] = [];
   for (const line of fs.readFileSync(path.join(ctx.dir, 'stdout.json'), 'utf8').split(/\r?\n/)) {
     if (!line.trim()) continue;
     let event: Json; try { event = JSON.parse(line); } catch { continue; }
     if (!event || typeof event !== 'object') continue;
     if (event.rate_limits || event.payload?.rate_limits) limitEvents.push(event);
+    if (['thread.started', 'turn.started', 'turn.completed'].includes(event.type)) {
+      const reported = event.model ?? event.turn?.model;
+      if (typeof reported === 'string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(reported)) reportedModels.add(reported);
+    }
     if (event.type === 'turn.completed') {
       turns++;
-      if (Number.isInteger(event.usage?.input_tokens)) tokensIn = (tokensIn ?? 0) + event.usage.input_tokens;
-      if (Number.isInteger(event.usage?.output_tokens)) tokensOut = (tokensOut ?? 0) + event.usage.output_tokens;
+      if (Number.isInteger(event.usage?.input_tokens)) { tokensIn = (tokensIn ?? 0) + event.usage.input_tokens; inputTurns++; }
+      if (Number.isInteger(event.usage?.output_tokens)) { tokensOut = (tokensOut ?? 0) + event.usage.output_tokens; outputTurns++; }
+      if (Number.isInteger(event.usage?.cached_input_tokens)) { cachedIn += event.usage.cached_input_tokens; cachedTurns++; }
+      if (Number.isInteger(event.usage?.reasoning_output_tokens)) { reasoning += event.usage.reasoning_output_tokens; reasoningTurns++; }
     }
     // The first error event carries the descriptive message; turn.failed only fills in when there is none.
     if (event.type === 'error' && !eventError) eventError = String(event.message ?? event.type).slice(0, 300);
@@ -79,18 +89,32 @@ function complete(job: Json, ctx: RunContext, cwd: string, code: number | null, 
   }
   const file = path.join(ctx.dir, 'last-message.txt');
   const result = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+  const stderr = fs.readFileSync(path.join(ctx.dir, 'stderr.log'), 'utf8');
+  const group = Boolean(job.options?.workload);
+  const verified = group && code === 0 && turns === 1 && !eventError && !reason ? receipt?.verified() : undefined;
+  const reportedModel = group ? verified?.model ?? null : reportedModels.size === 1 ? [...reportedModels][0] : null;
+  if (verified) ctx.annotate({ reported_model_source: verified.source, ...(verified.effort ? { reported_effort: verified.effort } : {}) });
   const limits = codexLimits(limitEvents, ctx.usage());
   // Quota observations remain useful even when the CLI chose an unknown model.
   const reply = { usage: limits.usage,
     ...(typeof job.model === 'string' && job.model ? { consumption: { family: codexLine(job.model), rows: limits.evidence } } : {}) };
   const fields = { exit_code: code, result, turns, changed_files: changed, tokens_in: tokensIn, tokens_out: tokensOut,
+    usage_detail: {
+      cached_input: turns > 0 && cachedTurns === turns ? cachedIn : null,
+      uncached_input: turns > 0 && tokensIn != null && cachedTurns === turns && inputTurns === turns && cachedIn <= tokensIn ? tokensIn - cachedIn : null,
+      reasoning: turns > 0 && reasoningTurns === turns ? reasoning : null,
+      output_excluding_reasoning: tokensOut != null && reasoningTurns === turns && outputTurns === turns && reasoning <= tokensOut
+        ? tokensOut - reasoning : null,
+    },
+    reported_model: reportedModel,
     cooldown_until: limits.cooldownUntil };
   if (reason) return ctx.finish(reason === 'CANCELLED' ? 'cancelled' : 'failed', { ...fields, error: reason }, reply);
   if (code === 0 && result?.trim() && !eventError) {
-    if (typeof job.model === 'string' && job.model) ctx.store.markModelValidated(codex.capabilities.id, job.model);
+    if (typeof job.model === 'string' && job.model && (!group || reportedModel === job.model))
+      ctx.store.markModelValidated(codex.capabilities.id, job.model);
     return ctx.finish('completed', fields, reply);
   }
-  const stderrTail = fs.readFileSync(path.join(ctx.dir, 'stderr.log'), 'utf8').slice(-500).trim();
+  const stderrTail = stderr.slice(-500).trim();
   const message = eventError ?? stderrTail;
   const quota = limits.reached || /usage limit|rate limit|quota/i.test(message);
   if (!quota && ENTITLEMENT_ERROR_PATTERN.test(message) && typeof job.model === 'string' && job.model) {
@@ -116,10 +140,28 @@ const cli: CliRoute = {
   },
 };
 
-export function codexArgs(command: RouteCommand, job: Json, cwd: string, dir: string): string[] {
+type CodexCredentialStore = 'file' | 'keyring' | 'auto' | 'ephemeral';
+
+export function readCodexCredentialStore(home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')): CodexCredentialStore | undefined {
+  let source: string;
+  try { source = fs.readFileSync(path.join(home, 'config.toml'), 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const store = parseToml(source).cli_auth_credentials_store;
+  if (store === undefined || store === 'file' || store === 'keyring' || store === 'auto' || store === 'ephemeral') return store;
+  throw new Error('Unsupported Codex CLI credential store');
+}
+
+const credentialStoreOverride = (store: CodexCredentialStore) => 'cli_auth_credentials_store=' + JSON.stringify(store);
+
+export function codexArgs(command: RouteCommand, job: Json, cwd: string, dir: string, credentialStore?: CodexCredentialStore): string[] {
   return [...(command.prefix ?? []), 'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+    ...(credentialStore ? ['-c', credentialStoreOverride(credentialStore)] : []),
     '-s', job.mode === 'edit' ? 'workspace-write' : 'read-only', '-C', cwd, '-o', path.join(dir, 'last-message.txt'),
-    ...(job.options?.patch_turn ? ['-c', 'features.shell_tool=false', '-c', 'features.unified_exec=false', '-c', 'features.code_mode=false',
+    ...(job.options?.workload ? ['--color', 'never', '-c', 'otel.exporter="none"', '-c', 'otel.trace_exporter="none"'] : []),
+    ...(job.options?.patch_turn || job.options?.workload ? ['-c', 'features.shell_tool=false', '-c', 'features.unified_exec=false', '-c', 'features.code_mode=false',
       '-c', 'features.request_permissions_tool=false', '-c', 'web_search="disabled"'] : []),
     ...(job.model ? ['-m', job.model] : []),
     ...(job.effort ? ['-c', `model_reasoning_effort="${job.effort}"`] : []),
@@ -484,13 +526,41 @@ export const codex: PlatformAdapter = {
   usage: reply => reply.usage,
   consumption: reply => reply.consumption,
   launch(job, ctx) {
-    // Use the job's sandbox and do not load user config or save a session.
+    // Keep the job sandbox and skip native tools and rules. Carry only the credential-store selection.
     launchSelectedCli(job, ctx, cli, resolveCodex, (command, version) => {
-      const choice = queuedCliSelection(readCodexModels(version), job);
+      const choice = queuedCliSelection(readCodexModels(version), job, ctx.store.modelEntitlements('codex'));
       if (choice.error) return ctx.finish('failed', { error: `MODEL_SELECTION_UNVERIFIED: ${choice.error}; resubmit after refreshing the CLI cache` });
-      if (choice.fallback) ctx.annotate({ model_source: choice.fallback });
+      if (choice.fallback) ctx.annotate(choice.fallback.requested
+        ? { dispatch_selection_fallback: choice.fallback }
+        : { model_source: choice.fallback });
       const dispatched = { ...job, model: choice.model, effort: choice.effort };
-      launchCli(job, ctx, command, cwd => codexArgs(command, dispatched, cwd, ctx.dir), (cwd, code, reason) => complete(dispatched, ctx, cwd, code, reason));
+      let credentialStore: CodexCredentialStore | undefined;
+      try { if (!ctx.options.codex) credentialStore = readCodexCredentialStore() ?? 'file'; }
+      catch {
+        return ctx.finish('failed', { error: 'CODEX_SUBSCRIPTION_UNAVAILABLE: could not resolve the native Codex credential store' });
+      }
+      const launchAuthenticatedWorker = () => {
+        const receipt = job.options?.workload ? codexReceipt() : undefined;
+        launchCli(job, ctx, command, cwd => codexArgs(command, dispatched, cwd, ctx.dir, credentialStore),
+          (cwd, code, reason) => complete(dispatched, ctx, cwd, code, reason, receipt), receipt);
+      };
+      // Only real workers check the native subscription. File is the CLI default when no store is configured.
+      if (ctx.options.codex) return launchAuthenticatedWorker();
+      const authStore = credentialStore ?? 'file';
+      const checking: Active = {};
+      ctx.track(checking);
+      void runCapture(command, ['-c', credentialStoreOverride(authStore), 'login', 'status'], 10_000)
+        .then(({ code, out }) => {
+          if (ctx.active() !== checking) return;
+          if (checking.reason) return ctx.finish(checking.reason === 'CANCELLED' ? 'cancelled' : 'failed', { error: checking.reason });
+          if (code !== 0 || !/^Logged in using ChatGPT(?:\s|$)/im.test(out))
+            return ctx.finish('failed', { error: 'CODEX_SUBSCRIPTION_UNAVAILABLE: the native credential store did not report a ChatGPT login' });
+          ctx.annotate({ cli_auth_store: authStore, cli_auth_mode: 'chatgpt' });
+          launchAuthenticatedWorker();
+        }).catch(() => {
+          if (ctx.active() === checking)
+            ctx.finish('failed', { error: 'CODEX_SUBSCRIPTION_UNAVAILABLE: could not verify the native ChatGPT login' });
+        });
     });
   },
 };

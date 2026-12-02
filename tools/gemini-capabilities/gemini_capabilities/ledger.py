@@ -154,6 +154,42 @@ class Ledger:
         with self._db(True) as db:
             self._put(db, "enabled", bool(enabled))
 
+    def ac_billing(self, key_fingerprint):
+        with self._db() as db:
+            return self._ac_billing(db, key_fingerprint)
+
+    def _ac_billing(self, db, key_fingerprint):
+        config = self._get(db, "ac_provider_cutoff")
+        if config is None:
+            return None
+        blocker = ("billing_target_changed" if config["key_fingerprint"] != key_fingerprint else
+                   "disabled" if not self._get(db, "enabled", False) else
+                   "overrun" if self._get(db, "overrun") else config.get("refusal"))
+        return {"mode": "provider-cutoff", "blocker": blocker}
+
+    def configure_ac_billing(self, key_fingerprint):
+        with self._db(True) as db:
+            if key_fingerprint is None:
+                db.execute("DELETE FROM settings WHERE key='ac_provider_cutoff'")
+            else:
+                self._put(db, "ac_provider_cutoff", {"key_fingerprint": key_fingerprint})
+            return self._ac_billing(db, key_fingerprint)
+
+    def _refuse_ac_billing(self, db):
+        config = self._get(db, "ac_provider_cutoff")
+        if config is not None:
+            self._put(db, "ac_provider_cutoff", {**config, "refusal": "http_402"})
+
+    def refuse_ac_billing(self):
+        with self._db(True) as db:
+            self._refuse_ac_billing(db)
+
+    def require_ac_billing(self, key_fingerprint, db=None):
+        state = self.ac_billing(key_fingerprint) if db is None else self._ac_billing(db, key_fingerprint)
+        if state is None or state["blocker"]:
+            raise HelperError((state or {}).get("blocker") or "ac_billing_disabled",
+                              "AC provider-cutoff billing is paused; check this account before re-enabling")
+
     # ---- positions -----------------------------------------------------------------------------------------
     def _position(self, db, funding, now):
         # Every charge from a request created after (observation - billing lag) counts against the observed balance,
@@ -245,7 +281,7 @@ class Ledger:
         return out + ([blocker] if blocker else [])
 
     # ---- jobs ----------------------------------------------------------------------------------------------
-    def _check_admission(self, db, request, reservation, key_fingerprint, now):
+    def _check_admission(self, db, request, reservation, key_fingerprint, now, *, provider_cutoff=False):
         if db.execute("SELECT 1 FROM jobs WHERE job_id=?", (request["job_id"],)).fetchone():
             raise HelperError("duplicate_request", "This job_id was already submitted; it is never replayed")
         if not self._get(db, "enabled", False):
@@ -253,7 +289,7 @@ class Ledger:
         if self._get(db, "overrun"):
             raise HelperError("overrun", "A request cost more than it reserved; review it, then run clear-overrun")
         funding = self._get(db, "funding")
-        blocker = self._funding_blocker(funding, now, key_fingerprint)
+        blocker = self._funding_blocker(funding, now, key_fingerprint) if not provider_cutoff else None
         if blocker:
             raise HelperError(blocker, {"funding_missing": "Record a funding snapshot first",
                                         "grant_expired": "A recorded credit grant expired; record the current balance first",
@@ -265,6 +301,9 @@ class Ledger:
         cap = min(micro(request["max_cost_usd"], "max_cost_usd"), micro(self.policy.get("max_job_usd", "2.00"), "max_job_usd"))
         if reservation > cap:
             raise HelperError("job_cap_exceeded", f"Worst-case reservation ${usd(reservation)} exceeds the job ceiling ${usd(cap)}")
+        if provider_cutoff:
+            self.require_ac_billing(key_fingerprint, db)
+            return funding
         position = self._position(db, funding, now)
         if reservation > position["spendable"]:
             raise HelperError("insufficient_funds", "The recorded credit allocation cannot cover this reservation")
@@ -272,20 +311,27 @@ class Ledger:
             raise HelperError("monthly_budget_exhausted", "This month's credit budget is used up")
         return funding
 
-    def preflight(self, request, minimum_reservation, key_fingerprint):
+    def preflight(self, request, minimum_reservation, key_fingerprint, *, provider_cutoff=False):
         """Reject locally before the token count. Reserve checks again under the write lock."""
         with self._db() as db:
-            self._check_admission(db, request, minimum_reservation, key_fingerprint, now_utc())
+            self._check_admission(db, request, minimum_reservation, key_fingerprint, now_utc(), provider_cutoff=provider_cutoff)
 
-    def reserve(self, request, reservation, key_fingerprint, now=None):
+    def reserve(self, request, reservation, key_fingerprint, now=None, *, provider_cutoff=False):
         with self._db(True) as db:
             now = now or now_utc()  # read under the write lock, so admission cannot cross an expiry
-            funding = self._check_admission(db, request, reservation, key_fingerprint, now)
+            funding = self._check_admission(db, request, reservation, key_fingerprint, now, provider_cutoff=provider_cutoff)
             db.execute("""INSERT INTO jobs(job_id,created_at,updated_at,status,model,funding_window_id,reservation_microusd,purpose,deliverable)
                 VALUES(?,?,?,?,?,?,?,?,?)""", (request["job_id"], iso(now), iso(now), "submitting", request["model"],
-                                               funding["funding_window_id"], reservation, request["purpose"], request["deliverable"]))
+                                               (funding or {}).get("funding_window_id", "ac-provider-cutoff"),
+                                               reservation, request["purpose"], request["deliverable"]))
 
-    def settle(self, job_id, status, actual, usage=None, error=None, evidence=None, now=None):
+    def record_project_progress(self, job_id, known_cost, usage):
+        # Evidence only: leaving actual_microusd NULL keeps the entire reservation held.
+        with self._db(True) as db:
+            db.execute("UPDATE jobs SET usage=?, updated_at=? WHERE job_id=? AND status='submitting'",
+                       (json.dumps({**usage, "knownProjectCostUsd": usd(known_cost)}), iso(now_utc()), job_id))
+
+    def settle(self, job_id, status, actual, usage=None, error=None, evidence=None, now=None, *, billing_refusal=False):
         now = now or now_utc()
         with self._db(True) as db:
             row = db.execute("SELECT status, reservation_microusd FROM jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -295,6 +341,8 @@ class Ledger:
                 raise HelperError("job_settled", "This job is already settled or uncertain")
             if actual > row["reservation_microusd"]:
                 self._put(db, "overrun", {"job_id": job_id, "at": iso(now)})
+            if billing_refusal:
+                self._refuse_ac_billing(db)
             db.execute("UPDATE jobs SET status=?, actual_microusd=?, usage=?, error=?, evidence=COALESCE(?, evidence), updated_at=? WHERE job_id=?",
                        (status, actual, json.dumps(usage) if usage is not None else None, error, evidence, iso(now), job_id))
 

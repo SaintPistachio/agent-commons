@@ -72,12 +72,20 @@ def _post(url, key, body, timeout, opener=default_opener):
 
 
 # Refusals that mean the request was not processed; anything else ambiguous stays uncertain.
-REFUSED = {400, 401, 403, 404, 429}
+REFUSED = {400, 401, 402, 403, 404, 429}
 
 
 def count_tokens(key, model, prompt, system=None, timeout=60, opener=default_opener):
     """Exact input tokens from the free countTokens method, so the reservation has a hard input bound."""
     body = {"contents": [{"role": "user", "parts": [{"text": prompt + ("\n" + system if system else "")}]}]}
+    return _count(key, model, body, timeout, opener)
+
+
+def count_request(key, model, request, timeout=60, opener=default_opener):
+    return _count(key, model, {"generateContentRequest": {"model": f"models/{model}", **request}}, timeout, opener)
+
+
+def _count(key, model, body, timeout, opener):
     try:
         with _post(f"{BASE}/models/{model}:countTokens", key, body, timeout, opener) as response:
             total = json.loads(response.read().decode("utf-8")).get("totalTokens")
@@ -85,7 +93,7 @@ def count_tokens(key, model, prompt, system=None, timeout=60, opener=default_ope
         raise HelperError(f"http_{exc.code}", "The Gemini API refused the token count") from None
     except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, json.JSONDecodeError):
         raise HelperError("count_tokens_failed", "Could not count tokens; nothing was submitted") from None
-    if not isinstance(total, int) or total < 0:
+    if type(total) is not int or total < 0:
         raise HelperError("count_tokens_failed", "The token count was not a number; nothing was submitted")
     return total
 
@@ -97,6 +105,10 @@ def generate(key, model, prompt, *, system=None, max_output_tokens, thinking_bud
         body["systemInstruction"] = {"parts": [{"text": system}]}
     # An explicit thinking budget bounds billable thinking; the reservation counts it on top of the output cap.
     body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+    return generate_request(key, model, body, timeout=timeout, opener=opener)
+
+
+def generate_request(key, model, body, *, timeout, opener=default_opener, include_content=False):
     try:
         with _post(f"{BASE}/models/{model}:generateContent", key, body, timeout, opener) as response:
             reply = json.loads(response.read().decode("utf-8"))
@@ -111,8 +123,11 @@ def generate(key, model, prompt, *, system=None, max_output_tokens, thinking_bud
     candidates = reply.get("candidates") or []
     parts = (candidates[0].get("content") or {}).get("parts", []) if candidates else []
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    return {"text": text, "usage": reply.get("usageMetadata") or {}, "model_version": reply.get("modelVersion"),
-            "finish_reason": candidates[0].get("finishReason") if candidates else None}
+    result = {"text": text, "usage": reply.get("usageMetadata") or {}, "model_version": reply.get("modelVersion"),
+              "finish_reason": candidates[0].get("finishReason") if candidates else None}
+    if include_content:
+        result["content"] = candidates[0].get("content") if candidates else None
+    return result
 
 
 def list_models(key, timeout=60, opener=default_opener):

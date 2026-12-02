@@ -23,13 +23,18 @@ _REGISTRY_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__
 def _registered_responses_models():
     """Responses models with a verified registry entry (pricing and limits). policy.validate_request checks the
     model, tier and prices against the same registry, so adding a verified entry is all a new model needs."""
+    models = _registry_models()
+    return {name for name, entry in models.items()
+            if isinstance(entry, dict) and isinstance(entry.get("capabilities"), dict) and "responses" in entry["capabilities"]}
+
+
+def _registry_models():
     try:
         with open(_REGISTRY_FILE, encoding="utf-8") as handle:
             models = json.load(handle)["models"]
     except (OSError, ValueError, KeyError, TypeError):
-        return set()
-    return {name for name, entry in models.items()
-            if isinstance(entry, dict) and isinstance(entry.get("capabilities"), dict) and "responses" in entry["capabilities"]}
+        return {}
+    return models if isinstance(models, dict) else {}
 
 
 class AdapterError(Exception):
@@ -366,10 +371,19 @@ def validate_payload(request):
             if "instructions" in payload:
                 _text(payload["instructions"], empty=True)
             if "reasoning" in payload:
-                _fields(payload["reasoning"], {"effort"}, {"effort"})
+                reasoning = payload["reasoning"]
+                _fields(reasoning, {"effort", "mode"})
+                if not reasoning:
+                    _bad("Reasoning requires effort or mode.")
                 efforts = {"low", "medium", "high", "xhigh", "max"} | ({"none"} if model == "gpt-6-luna" else set())
-                if payload["reasoning"]["effort"] not in efforts:
+                if "effort" in reasoning and (not isinstance(reasoning["effort"], str) or reasoning["effort"] not in efforts):
                     _bad("Unsupported reasoning effort for this model.")
+                if "mode" in reasoning:
+                    response_capability = _registry_models().get(model, {}).get("capabilities", {}).get("responses", {})
+                    if reasoning["mode"] not in ("standard", "pro") or reasoning["mode"] not in response_capability.get("reasoning_modes", ()):
+                        _bad("Unsupported reasoning mode for this model.")
+                    if reasoning["mode"] == "pro" and (payload.get("tools") or request.get("tier") == "batch"):
+                        _bad("Pro mode requires a single synchronous advisory request without tools.")
             if "text" in payload:
                 _fields(payload["text"], {"format"}, {"format"})
                 fmt = payload["text"]["format"]
@@ -531,7 +545,9 @@ def reported_configuration(body):
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
     if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
         effort = None
-    return {"reported_model": model, "selected_effort": effort}
+    mode = reasoning.get("mode") if isinstance(reasoning, dict) else None
+    return {"reported_model": model, "selected_effort": effort,
+            **({"reported_reasoning_mode": mode} if mode in ("standard", "pro") else {})}
 
 
 def normalize_result(request, body):

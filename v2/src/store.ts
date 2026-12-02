@@ -5,22 +5,30 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { migrate } from './schema.ts';
 import { parsePacket, one, type OutcomeNode } from './air/parser.ts';
+import { decodeAirJob } from './air/job.ts';
 import { AirParseError, STATUS_OF_CODE, type AirItem, type AirNode, type HandleKind } from './air/types.ts';
 import { acceptanceHistory, appendOutcome, applyEvidenceDetail, CALLER_OUTCOMES, recordConsultOutcome, type CallerOutcome } from './outcomes.ts';
 import { entityLine, txReply, syncHeader, kv, kl, q, type Names } from './air/format.ts';
 import { AIR_PRIMER, AIR_WORKER_PRIMER, AIR_PATCH_PRIMER } from './air/primer.ts';
 import { applyPatchBlocks, buildRepairContext, parsePatchBlocks, summarizePatchBlocks } from './patch.ts';
-import { planCorrection, repairPrompt, repairTrigger } from './repair.ts';
+import { diffSectionLabel, diffSections, prepareSavedDiff, SAVED_DIFF_LIMIT, utf8Prefix } from './saved-diff.ts';
+import { isOutputLimited, openAIPrepaidRefused, planCorrection, repairPrompt, repairTrigger } from './repair.ts';
 import { describe } from './air/decompile.ts';
 import { CommonsError, fail } from './errors.ts';
 import { text, optText, MAX_TEXT } from './validate.ts';
 import { adapter, adapterIds, allAdapters, DEFAULT_ROUTE } from './adapters/registry.ts';
+import { PREPAID_ROUTE_PREFERENCE, preferAntigravity } from './adapters/route-policy.ts';
 import { compareVersionParts, parseModelVersion, supersededBy } from './adapters/inventory.ts';
-import { compareCostEfficiency, modelPricing } from './adapters/model-pricing.ts';
-import { INTENTS, EFFORTS, type AdapterCapabilities, type ProbeResult, type UsageDiagnostic, type UsageMetadata, type UsageObservation, type UsageWindow } from './adapters/types.ts';
+import { compareCostEfficiency, compatibleEffort, EFFORT_MULTIPLIERS, isMaxEffort, modelPricing } from './adapters/model-pricing.ts';
+import { antigravity as antigravityAdapter } from './adapters/antigravity.ts';
+import { ANTIGRAVITY_RECEIPT_SOURCE, antigravityReceiptSchema } from './adapters/antigravity-receipt.ts';
+import { openAIReasoningModeError } from './adapters/openai-api.ts';
+import { compactReview, matchesReviewModel, modelKey, preferOpenAIApi, proEscalationReferences, proposalChoice, sealedGroupResult, usageCount, type GroupPromptExperiment, type GroupSeat, type GroupWorkload, type ReviewModel, type ReviewSeat, type WorkloadState } from './group-review.ts';
+import { INTENTS, EFFORTS, type AdapterCapabilities, type ModelSourceFallback, type ProbeResult, type UsageDiagnostic, type UsageMetadata, type UsageObservation, type UsageWindow } from './adapters/types.ts';
 import { git, RESULT_LIMIT } from './adapters/shared.ts';
 import { resolvePatchCheck } from './patch-check.ts';
-import { buildContext, checkSecrets, inside, realDirectory, redactSecrets, resolveContextRoot, same } from './context.ts';
+import { buildContext, checkSecrets, DATA_FENCE_CHARS, inside, realDirectory, redactSecrets, resolveContextRoot, same, storedContextCoverage, type ContextCoverage } from './context.ts';
+import { importIssueInbox, importJobIssues, jobIssueSignal, reportManualIssue, updateIssue } from './issues.ts';
 import { loadWorkerPolicy, workerPolicyMessage, type WorkerPolicy } from './worker-policy.ts';
 import { formatGraphContext, queryGraph, resolveGraphDir } from './graph.ts';
 import { loadEmbeddingsConfig, providerId, requestEmbedding } from './embeddings.ts';
@@ -36,6 +44,18 @@ import os from 'node:os';
 
 export { CommonsError } from './errors.ts';
 export type Json = Record<string, any>;
+type QueueWaitReason = 'global_limit' | 'route_limit' | 'route_update' | 'route_cooldown' | 'toolset_limit' | 'toolset_slots';
+type QueueWait = { reason: QueueWaitReason | null; since: string; observer: string; elapsed_ms: Partial<Record<QueueWaitReason, number>> };
+function transitionQueueWait(previous: QueueWait | undefined, reason: QueueWaitReason | null, at: string, observer: string): QueueWait | undefined {
+  if (!previous && !reason) return;
+  if (previous?.observer === observer && previous.reason === reason) return;
+  const elapsed = { ...previous?.elapsed_ms };
+  if (previous?.reason && previous.observer === observer) {
+    const duration = Date.parse(at) - Date.parse(previous.since);
+    if (Number.isFinite(duration)) elapsed[previous.reason] = (elapsed[previous.reason] ?? 0) + Math.max(0, duration);
+  }
+  return { reason, since: at, observer, elapsed_ms: elapsed };
+}
 export interface Actor { id: string; name: string; role: 'operator' | 'participant' }
 export { downsamplePoints, type UsageHistoryCycle, type UsageHistoryPoint };
 interface OutcomeCandidate {
@@ -46,9 +66,24 @@ interface OutcomeCandidate {
   /** A paid route admitted for prepaid spend-down; it competes in the subscription band. */
   spendDown?: boolean;
 }
+type RouteCandidateOptions = { excludeRoute?: string; promptChars?: number; newAdvice?: boolean };
+type RoutePlanBlocker = { code: string; message: string; effortCandidate?: string };
 
 /** Ceiling for each prepaid spend-down job (the helper still admits each request against the grant). */
 const SPEND_DOWN_MAX_USD = 2;
+const PAID_REVIEW_OUTPUT_TOKENS = 32768;
+const spendDownCeiling = (limit: unknown) => {
+  if (limit == null) return SPEND_DOWN_MAX_USD;
+  const amount = Number(limit), cents = Math.round(amount * 100);
+  if (!Number.isFinite(amount)) return NaN;
+  const rounded = amount === cents / 100 ? amount : Math.floor(amount * 100) / 100;
+  return Math.min(rounded, SPEND_DOWN_MAX_USD);
+};
+const workerPromptChars = (prompt: string, protocol: string, context?: string | null, hasRoomTranscript = false) => {
+  const primer = protocol === 'patch' ? AIR_PATCH_PRIMER : protocol === 'air' ? AIR_WORKER_PRIMER : '';
+  return (primer ? primer.length + 2 : 0) + (context ? context.length + DATA_FENCE_CHARS + 2 : 0)
+    + (primer || context ? '@request\n'.length : 0) + prompt.length + (hasRoomTranscript ? DATA_FENCE_CHARS : 0);
+};
 
 export const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
@@ -59,6 +94,33 @@ function list(value: unknown, name: string): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || value.length > 200) fail('INVALID_INPUT', 400, `${name} must be a list of up to 200 items`);
   return (value as unknown[]).map((item, i) => text(item, `${name}[${i}]`, 4096));
+}
+function jobRoutingInputs(input: Json) {
+  if (input.repair !== undefined && input.repair !== null && input.repair !== 'auto' && input.repair !== 'off')
+    fail('INVALID_INPUT', 400, 'repair must be auto or off');
+  const callerIntent = input.intent ?? null, callerEff = input.eff ?? null;
+  if (callerIntent !== null && !(INTENTS as readonly string[]).includes(callerIntent)) fail('INVALID_INPUT', 400, `intent must be one of ${INTENTS.join(', ')}`);
+  if (callerEff !== null && !(EFFORTS as readonly string[]).includes(callerEff)) fail('INVALID_INPUT', 400, `eff must be one of ${EFFORTS.join(', ')}`);
+  return { callerIntent, callerEff, mode: input.mode ?? (callerIntent === 'edit' ? 'edit' : 'advice') };
+}
+function oneOffJobInput(input: Json, mode: string, patchEdit: boolean) {
+  if (mode !== 'advice' || input.protocol === 'patch' || patchEdit || input.cwd != null || input.tools != null
+    || [true, 'yes', 'true', '1', 1].includes(input.shell))
+    fail('ONE_OFF_ADVICE_ONLY', 400, 'One-off reviews run advice jobs without a caller workspace or tool set.');
+  if (input.cost === 'paid') fail('ONE_OFF_PAID_ROUTE', 400, 'One-off reviews use local or subscription routes.');
+  return { ...input, cost: input.cost ?? 'sub' };
+}
+function checkOneOffRoute(capabilities: AdapterCapabilities) {
+  if (capabilities.billing === 'paid') fail('ONE_OFF_PAID_ROUTE', 400, 'One-off reviews use local or subscription routes.');
+  if (capabilities.oneOffAdvice === false) fail('ONE_OFF_ROUTE_UNCONFINED', 400, 'This route cannot confine native reads for a one-off review.');
+}
+function jobProtocol(input: Json, mode: string, patchEdit: boolean): 'text' | 'air' | 'patch' {
+  if (patchEdit && (mode !== 'edit' || (input.protocol != null && input.protocol !== 'patch')
+    || input.tools != null || [true, 'yes', 'true', '1', 1].includes(input.shell)))
+    fail('INVALID_INPUT', 400, 'check requires mode=edit and the patch protocol; shell and tool sets are unavailable');
+  const protocol = patchEdit ? 'patch' : input.protocol ?? 'text';
+  if (protocol !== 'text' && protocol !== 'air' && protocol !== 'patch') fail('INVALID_INPUT', 400, 'protocol must be text, air or patch');
+  return protocol;
 }
 function version(value: unknown): number {
   if (!Number.isSafeInteger(value) || (value as number) < 1) fail('INVALID_INPUT', 400, 'version must be a positive integer');
@@ -104,6 +166,8 @@ function confidence(value: unknown): number | null {
 interface AirResult { kind: string; id: string; handle: string; reply?: string; text?: string; review?: string; hint?: string; wake?: string; warnings?: string[] }
 
 export class Store {
+  private readonly queueObserver = randomUUID();
+  experimentalGroupPrompt?: GroupPromptExperiment;
   readonly db: DatabaseSync;
   readonly home: string;
   /** Where the apps' own configuration lives, for the shared tool hub (tests replace it). */
@@ -120,6 +184,39 @@ export class Store {
     this.seedProfiles();
   }
   close(): void { this.db.close(); }
+
+  importIssues(): void {
+    const transaction = <T>(work: () => T) => this.transaction(work);
+    try { importJobIssues(this.db, transaction); }
+    catch { console.error(JSON.stringify({ event: 'issues.job_import_failed' })); }
+    try { importIssueInbox(this.db, transaction, this.home); }
+    catch { console.error(JSON.stringify({ event: 'issues.watchdog_import_failed' })); }
+  }
+
+  recordJobIssue(id: string, code: string): void {
+    const signal = jobIssueSignal(code, now());
+    if (signal) this.db.prepare(`UPDATE jobs SET issue_signals=json_insert(issue_signals,'$[#]',json(?)) WHERE id=?
+      AND NOT EXISTS (SELECT 1 FROM json_each(issue_signals)
+        WHERE CASE WHEN type='object' THEN json_extract(value,'$.code') END=json_extract(?,'$.code'))`).run(signal, id, signal);
+  }
+
+  triageIssue(id: number, version: number, actor: Actor, input: { status?: string; reason?: string; evidence?: string; task?: string }) {
+    if (actor.role !== 'operator') fail('OPERATOR_REQUIRED', 403);
+    if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(version) || version < 1) fail('INVALID_INPUT');
+    return this.transaction(() => {
+      const taskId = input.task === undefined ? undefined : this.task(input.task).id;
+      const issue = this.db.prepare('SELECT scope FROM issues WHERE id=?').get(id);
+      const handle = input.evidence && /^([acj])[1-9]\d*$/u.exec(input.evidence);
+      if (issue && input.status === 'resolved' && handle) {
+        const table = handle[1] === 'a' ? 'artifacts' : handle[1] === 'c' ? 'checkpoints' : 'jobs';
+        const evidence = this.db.prepare(`SELECT project_id FROM ${table} WHERE id=?`)
+          .get(this.resolveId(handle[1] as 'a' | 'c' | 'j', input.evidence!));
+        if (!evidence || (issue.scope !== 'installation' && evidence.project_id !== issue.scope))
+          fail('ISSUE_EVIDENCE_NOT_IN_SCOPE', 400);
+      }
+      return updateIssue(this.db, id, version, actor.id, { ...input, taskId });
+    });
+  }
 
   transaction<T>(work: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
@@ -197,12 +294,16 @@ export class Store {
       .run(projectId, taskId, kind, action, id, handle, actorId, entityLine(kind, row, this.names), now());
     indexMemoryRow(this.db, kind, row, handle);
     // Wake air_wait callers after the surrounding transaction has committed.
-    if (kind === 'job') setImmediate(() => this.jobEvents.emit('job', id));
+    if (kind === 'job') setImmediate(() => this.jobEvents.emit('job', id, action, row.status));
   }
 
   /** Job state changes, for air_wait. 'close' wakes every waiter when the service stops. */
   readonly jobEvents = new EventEmitter().setMaxListeners(0);
   /** Ends every pending air_wait now (the service is stopping); each answers with the state it sees. */
+  hasPendingDispatch(): boolean {
+    return !!this.db.prepare(`SELECT 1 WHERE EXISTS (SELECT 1 FROM jobs WHERE status='queued')
+      OR EXISTS (SELECT 1 FROM group_workloads WHERE phase<>'done')`).get();
+  }
   wakeWaiters(): void { this.jobEvents.emit('close'); }
 
   /**
@@ -261,6 +362,7 @@ export class Store {
     const cap = Math.min(limit, 240);
     const job = this.jobRecord(id)!;
     const options = job.options ?? {};
+    if (sealedGroupResult(options)) return this.airItem(handle, cap, null)[0];
     let result = typeof job.result === 'string' ? job.result : '';
     if (typeof options.output_artifact === 'string') {
       try {
@@ -332,6 +434,27 @@ export class Store {
   private project(id: unknown): Json {
     const row = this.db.prepare('SELECT * FROM projects WHERE id=?').get(this.resolveId('p', text(id, 'project_id', 256))) as Json | undefined;
     return row ?? fail('PROJECT_NOT_FOUND', 404);
+  }
+  private oneOffWorkspace(project: Json, create = false): string | undefined {
+    // A reserved ID identifies projects created by AIR, never a caller-provided filesystem path.
+    if (project.root !== null || !/^one-off-[\da-f]{64}$/.test(project.id)) return undefined;
+    if (project.archived) fail('PROJECT_ARCHIVED', 409, 'This one-off review is archived.');
+    const home = realDirectory(this.home) ?? fail('PROJECT_ROOT_INVALID', 400, 'The Agent Commons data directory is unavailable.');
+    const workspaceHome = path.join(path.dirname(home), `${path.basename(home).replace(/-data$/i, '')}-worktrees`);
+    const parent = path.join(workspaceHome, 'one-off-reviews');
+    const root = path.join(parent, project.id);
+    for (const directory of [workspaceHome, parent, root]) {
+      const entry = fs.lstatSync(directory, { throwIfNoEntry: false });
+      if (!entry && !create) continue;
+      if (!entry) fs.mkdirSync(directory);
+      if (same(realDirectory(directory) ?? '') !== same(directory))
+        fail('PROJECT_ROOT_CHANGED', 409, 'The one-off workspace must be a physical directory in the Agent Commons worktree folder.');
+    }
+    return root;
+  }
+  private checkOneOffContext(refs: string[]): void {
+    if (refs.some(ref => !/^(art|task|job|recall):/.test(ref)))
+      fail('CTX_NOT_ALLOWED', 400, 'One-off reviews take inline evidence or context stored in the review project.');
   }
   private task(id: unknown): Json {
     const row = this.db.prepare('SELECT * FROM tasks WHERE id=?').get(this.resolveId('t', text(id, 'task_id', 256))) as Json | undefined;
@@ -658,7 +781,7 @@ export class Store {
       if (route.billing === 'paid') { note('paid'); continue; }
       if (route.state !== 'verified') { note(route.state); continue; }
       if (route.cooldownUntil) { note('cooldown'); continue; }
-      if (message.task_id && Number((this.db.prepare("SELECT count(*) n FROM jobs WHERE task_id=? AND trigger IS NOT NULL AND trigger NOT IN ('room','resume')").get(message.task_id) as Json).n) >= MAX_CONSULTS_PER_TASK) { note('MAX_CONSULTS'); continue; }
+      if (message.task_id && Number((this.db.prepare("SELECT count(*) n FROM jobs WHERE task_id=? AND trigger IS NOT NULL AND trigger NOT IN ('room','resume','repair')").get(message.task_id) as Json).n) >= MAX_CONSULTS_PER_TASK) { note('MAX_CONSULTS'); continue; }
       const hourAgo = new Date(Date.now() - 3600000).toISOString();
       if (Number((this.db.prepare("SELECT count(*) n FROM jobs WHERE trigger='wake' AND json_extract(options,'$.asked_by')=? AND created_at>?").get(asker.id, hourAgo) as Json).n) >= WAKES_PER_HOUR) { note('RATE'); continue; }
       const refs = [...(message.task_id ? [`task:${this.handleOf('t', message.task_id)}`] : []), ...(message.evidence as string[]).filter(e => /^(file|art|task|diff):/.test(e))];
@@ -735,6 +858,8 @@ export class Store {
     const room = this.discussion(input.discussion_id);
     if (!room.room_mode) fail('NOT_A_ROOM', 400, 'this discussion has no seats; open a room with ropen');
     if (room.status !== 'open') fail('DISCUSSION_CLOSED', 409);
+    if (room.room_mode === 'whole') return this.startGroupWorkload(actor, room, input);
+    if (input.name != null || input.effort != null) fail('INVALID_INPUT', 400, 'Workload names and discussion effort require a whole-workload group.');
     if (room.round >= room.max_rounds) fail('ROOM_MAX_ROUNDS', 409, `the room has used all ${room.max_rounds} rounds`);
     if (room.room_status === 'converged') fail('ROOM_CONVERGED', 409, 'every seat agreed; close the room with its outcome');
     if (room.room_status === 'running') fail('ROOM_BUSY', 409, 'the current round is still running; air_wait on its jobs');
@@ -819,21 +944,732 @@ export class Store {
     this.postSystemMessage(room.project_id, room.task_id, room.owner, `room ${handle} round ${room.round}/${room.max_rounds} done: ok ${count('ok')} chg ${count('chg')} blk ${count('blk')} `
       + `unfinished ${roundJobs.filter(j => j.status !== 'completed').length}; ${state === 'idle' ? `next: rstep g=${handle} (or dclose with the outcome)` : state}`, [handle], null);
   }
+
+  private startGroupWorkload(actor: Actor, room: Json, input: Json): Json {
+    if (actor.id !== room.owner && actor.role !== 'operator') fail('OWNER_REQUIRED', 403);
+    if (list(input.to, 'to').length) fail('INVALID_INPUT', 400, 'Every group seat reviews the whole workload.');
+    if (this.db.prepare("SELECT 1 FROM group_workloads WHERE room_id=? AND phase<>'done'").get(room.id))
+      fail('ROOM_BUSY', 409, 'The current workload is still active.');
+    const number = Number(room.round) + 1;
+    const discussionEffort = input.effort ?? 'med';
+    if (discussionEffort !== 'med' && discussionEffort !== 'high') fail('INVALID_INPUT', 400, 'Discussion effort must be med or high.');
+    const name = optText(input.name, 'name', 256) ?? `Workload ${number}`;
+    const brief = text(input.prompt, 'prompt', 8000);
+    const project = this.project(room.project_id);
+    const oneOff = this.oneOffWorkspace(project);
+    const cwd = optText(input.cwd, 'cwd', 4096);
+    if (oneOff && cwd) fail('ONE_OFF_ADVICE_ONLY', 400, 'One-off reviews run without a caller workspace.');
+    const root = oneOff ?? this.approvedProjectRoot(project.id);
+    const scope = cwd ? resolveContextRoot(root, cwd, [this.home]) : root;
+    const refs = [...(room.task_id ? [`task:${this.handleOf('t', room.task_id)}`] : []), ...list(input.context_refs, 'context_refs')];
+    if (oneOff) this.checkOneOffContext(refs);
+    if (refs.length > 20) fail('INVALID_INPUT', 400, 'A workload takes at most 20 evidence references.');
+    let revision: string | null = null;
+    try { revision = commitAt(scope, 'HEAD'); } catch { /* Non-Git workloads still bind the exact evidence bytes. */ }
+    const evidence = this.buildJobContext(project.id, root, scope, refs);
+    const content = `Source HEAD: ${revision ?? 'unavailable'}\n\n${evidence ?? 'No source evidence attached.'}`;
+    checkSecrets('group question and workload brief', [room.question, name, brief].join('\n'));
+    if (Buffer.byteLength(content) > MAX_ARTIFACT) fail('PROMPT_TOO_LARGE', 400, 'The shared evidence packet exceeds the artifact limit.');
+    const art = this.storeArtifact(project.id, actor.id, `${this.handleOf('g', room.id)}-w${number}-evidence.md`, 'group_evidence', content, 'group_evidence');
+    const id = randomUUID();
+    const state: WorkloadState = {
+      seats: (JSON.parse(room.seats) as GroupSeat[]).map(seat => ({ seat: { ...seat, eff: 'med' }, tried: [] })),
+      notes: [], published: [], hasDiff: refs.some(ref => ref.startsWith('diff:')),
+      hasProEvidence: refs.some(ref => /^(art|file|grep|job|diff):/.test(ref)),
+      quorum: Math.floor((JSON.parse(room.seats) as GroupSeat[]).length / 2) + 1, discussionEffort,
+      preferOpenAIApi: true,
+      protocol: 'deliberation-v1',
+      ...(this.experimentalGroupPrompt ? { experimentalPrompt: this.experimentalGroupPrompt } : {}),
+    };
+    this.db.prepare(`INSERT INTO group_workloads(id,room_id,number,name,brief,evidence_id,revision,cwd,phase,state,created_at)
+      VALUES(?,?,?,?,?,?,?,?,'determination',?,?)`).run(id, room.id, number, name, brief, art.id, revision, cwd, json(state), now());
+    this.db.prepare("UPDATE discussions SET round=?,room_status='running' WHERE id=?").run(number, room.id);
+    this.advanceGroupWorkload(this.groupWorkload(id));
+    const latest = this.groupWorkload(id), ready = JSON.parse(latest.state) as WorkloadState;
+    return { discussion: this.discussion(room.id), round: number, workload: id,
+      jobs: ready.seats.flatMap(s => s.determination ? [s.determination] : []), skipped: ready.seats.flatMap(s => s.missing ? [s.seat.seat + ':unavailable'] : []) };
+  }
+
+  private groupWorkload(id: string): GroupWorkload {
+    return this.db.prepare('SELECT * FROM group_workloads WHERE id=?').get(id) as unknown as GroupWorkload;
+  }
+
+  /** Advance from durable job results. Each transition and all of its newly queued jobs commit together. */
+  progressGroupWorkloads(): void {
+    const ids = this.db.prepare("SELECT id FROM group_workloads WHERE phase<>'done' ORDER BY created_at").all();
+    for (const { id } of ids) {
+      try {
+        this.transaction(() => {
+          const workload = this.groupWorkload(String(id));
+          if (workload.phase !== 'done') this.advanceGroupWorkload(workload);
+        });
+      } catch (error) {
+        console.error(JSON.stringify({ event: 'group.advance_failed', workload: id, error: String(error).slice(0, 250) }));
+        this.transaction(() => {
+          const workload = this.groupWorkload(String(id));
+          if (!workload || workload.phase === 'done') return;
+          if (this.db.prepare(`SELECT 1 FROM jobs WHERE room_id=? AND room_round=?
+            AND status IN ('queued','running','needs_review') LIMIT 1`).get(workload.room_id, workload.number)) return;
+          const state = JSON.parse(workload.state) as WorkloadState;
+          state.notes.push('Group progression stopped after an internal error. See the local service log.');
+          this.finishGroupWorkload(this.discussion(workload.room_id), workload, state, 'Blocked: group progression encountered an internal error.');
+        });
+      }
+    }
+  }
+
+  private antigravityGroupProbe?: () => 'pending' | 'ready' | 'unavailable';
+
+  setAntigravityGroupProbe(probe: () => 'pending' | 'ready' | 'unavailable'): void {
+    this.antigravityGroupProbe = probe;
+  }
+
+  private antigravityQualificationJob(fingerprint: string): Json | undefined {
+    const row = this.db.prepare(`SELECT id FROM jobs WHERE route=?
+      AND json_extract(options, '$.ag_receipt_qualification')=? ORDER BY seq DESC LIMIT 1`).get(antigravityAdapter.capabilities.id, fingerprint);
+    return row ? this.jobRecord(String(row.id)) : undefined;
+  }
+
+  antigravityGroupReceiptSchema(state: Json): number | undefined {
+    const known = antigravityReceiptSchema(state.bin_version);
+    if (known !== undefined) return known;
+    if (!state.binary_sha256) return;
+    const job = this.antigravityQualificationJob(state.binary_sha256);
+    if (job?.status === 'completed' && job.options?.cli?.version === state.bin_version
+        && job.result?.trim() === job.options.ag_receipt_nonce
+        && hasAntigravityReceipt(job) && matchesReviewModel(job.model, job.reported_model)
+        && job.options.model_evidence.served_effort === job.effort && job.options.model_evidence.schema === 1)
+      return 1;
+  }
+
+  private ensureAntigravityGroupReceipt(room: Json): 'pending' | 'ready' | 'unavailable' {
+    const binary = this.antigravityGroupProbe?.() ?? 'ready';
+    if (binary !== 'ready') return binary;
+    const state = this.platformState(antigravityAdapter.capabilities.id);
+    if (state?.bin_source !== 'acp') return 'ready';
+    if (this.antigravityGroupReceiptSchema(state)) return 'ready';
+    if (!state.binary_sha256 || !this.antigravityGroupProbe) return 'unavailable';
+    const prior = this.antigravityQualificationJob(state.binary_sha256);
+    if (prior) return ['queued', 'running'].includes(prior.status) ? 'pending' : 'unavailable';
+    if (!this.usageFor(antigravityAdapter.capabilities.id).some(row => row.pool === 'Gemini Models' && !row.stale && !row.closed
+        && (row.remaining_percent ?? 0) > 0)) return 'unavailable';
+    if (this.workerPolicy(antigravityAdapter.capabilities.id, null, 'advice') || this.routeQuotaState(antigravityAdapter.capabilities.id) === 0) return 'unavailable';
+    const candidate = antigravityAdapter.groupModels?.(this, this.home, 'medium')
+      .find(model => model.maker === 'google' && model.effort === 'medium');
+    if (!candidate) return 'unavailable';
+    try {
+      const nonce = randomUUID();
+      this.op_job_submit(SYSTEM_ACTOR, {
+        project_id: room.project_id, route: antigravityAdapter.capabilities.id, mode: 'advice', intent: 'review', model: candidate.model,
+        effort: 'medium', eff: 'med', cost: 'sub', timeout_minutes: 2, repair: 'off',
+        prompt: `Receipt qualification. Reply with this single identifier and no other text: ${nonce}`,
+      }, { trigger: 'room', options: { ag_receipt_qualification: state.binary_sha256, ag_receipt_nonce: nonce } });
+      return 'pending';
+    } catch (error) {
+      if (!(error instanceof CommonsError) || error.status >= 500) throw error;
+      return 'unavailable';
+    }
+  }
+
+  private groupModels(room: Json, workload: GroupWorkload, state: WorkloadState, eff: string, escalating = false): ReviewModel[] {
+    const oneOff = this.oneOffWorkspace(this.project(room.project_id));
+    const result: ReviewModel[] = [];
+    for (const route of this.routeStatus()) {
+      const platform = adapter(route.id);
+      if (route.id === antigravityAdapter.capabilities.id && this.antigravityGroupProbe && (this.antigravityGroupProbe() !== 'ready'
+        || (this.platformState(route.id)?.bin_source === 'acp' && !this.antigravityGroupReceiptSchema(this.platformState(route.id)!)))) continue;
+      if (state.openAIApiExhausted && route.id === PREPAID_ROUTE_PREFERENCE.primary) continue;
+      if (state.unverifiedRoutes?.includes(route.id) || route.state !== 'verified' || !route.limit || route.cooldownUntil || this.workerPolicy(route.id, null, 'advice')) continue;
+      if (!platform?.groupModels && this.routeQuotaState(route.id) === 0) continue;
+      if (route.billing === 'paid' && (oneOff || state.hasDiff || !this.prepaidGrantAvailable(route.id))) continue;
+      if (oneOff && platform?.capabilities.oneOffAdvice === false) continue;
+      const profile = this.db.prepare("SELECT * FROM platform_profiles WHERE adapter_id=? AND intent='review' AND eff=? AND enabled=1").get(route.id, eff) as Json | undefined;
+      if (!profile || !platform?.capabilities.modes.includes('advice')) continue;
+      const entitlements = this.modelEntitlements(route.id);
+      const medium = escalating && eff === 'med' && platform.profiles.some(p => p.intent === 'review' && p.eff === 'med' && p.effort === 'medium');
+      const config = this.resolveJobConfig({ eff, ...(medium ? { effort: 'medium' } : {}) }, route.id, profile, 'review', eff);
+      const fitEffort = (state.quorum || escalating) && eff !== 'max';
+      const models: Array<{ model: string; effort?: string; task?: string; maker?: string; quotaFallback?: boolean }> = platform.groupModels?.(this, this.home,
+        fitEffort ? config.effort ?? undefined : undefined) ?? [
+        ...(config.model ? [{ model: config.model }] : []),
+        ...(this.db.prepare(`SELECT model FROM route_models WHERE route=? AND state IN ('verified','validated','preferred')
+          AND source NOT LIKE '%:hidden' ORDER BY state='preferred' DESC,state='validated' DESC,last_seen_at DESC,model`).all(route.id) as Array<{ model: string }>),
+      ];
+      const candidates = new Map<string, ReviewModel>();
+      for (const item of models) {
+        if ((escalating && item.quotaFallback) || (fitEffort && item.effort && item.effort !== config.effort && !item.quotaFallback)) continue;
+        const spec = modelPricing(item.model);
+        if (!escalating && state.quorum && eff !== 'max' && spec?.tier === 4) continue;
+        if (entitlements.unentitled.has(item.model) || (spec && entitlements.unentitled.has(spec.line))
+          || this.supersededModel(route.id, item.model)
+          || (spec?.requiresEntitlement && ((!escalating && eff !== 'max') || (!entitlements.entitled.has(item.model) && !entitlements.entitled.has(spec.line))))) continue;
+        // Older jobs keep their frozen effort; new escalation candidates must accept medium.
+        if (medium && this.resolveJobConfig({ eff, model: item.model, effort: 'medium' }, route.id, profile, 'review', eff).error) continue;
+        const candidate = { ...item, ...(medium ? { effort: 'medium' } : {}), route: route.id, maker: item.maker ?? route.family, tier: spec?.tier ?? 0 };
+        const key = modelKey(candidate);
+        const prior = candidates.get(key);
+        if (!prior || (item.effort && item.effort === config.effort)) candidates.set(key, candidate);
+      }
+      result.push(...candidates.values());
+    }
+    return result;
+  }
+
+  private queueGroupJob(room: Json, workload: GroupWorkload, model: ReviewModel, seat: GroupSeat, evidence: string,
+    stage: GroupWorkload['phase'], transcript: string, choices: string[], reasoning?: { mode: 'standard' | 'pro'; source: string }): string {
+    const actor = (this.db.prepare('SELECT id,name,role FROM actors WHERE id=?').get(room.owner) as Actor | undefined) ?? SYSTEM_ACTOR;
+    const opening = `Whole-workload group ${this.handleOf('g', room.id)}, workload ${workload.number}: ${workload.name}\nGroup purpose: ${room.question}\nEntire workload: ${workload.brief}\n`;
+    const prefix = opening + (transcript ? '\nGroup determinations and discussion:\n' : '');
+    const { quorum, experimentalPrompt, protocol, followUp, hasProEvidence } = JSON.parse(workload.state) as WorkloadState;
+    const asksOwner = protocol && stage !== 'escalation'
+      ? ' If a requirement, priority, or acceptance criterion is essential and cannot be determined from the shared evidence, use verdict=blk with summary "clarify: <one focused question>". Put only the question in the summary and explain its impact separately.'
+      : '';
+    const remainingDisagreement = followUp
+      ? ' Focus on the specific issues left open by the previous replies. Only if a technical question remains that this group cannot resolve, use verdict=blk with summary "escalate: <specific technical question>" and give the competing evidence or the test that could settle it. Ask the owner about missing priorities with clarify instead.'
+        + (hasProEvidence ? ` For a consequential disagreement grounded in the frozen evidence, use summary "escalate: <technical question ending in ?> [evidence=${this.handleOf('a', workload.evidence_id)}; claims=jN,jM]" with two competing proposal job handles from different seats. Explain both competing conclusions and their supporting evidence in the review.` : '')
+      : ' If weighing the replies suggests a complete new proposal, describe it and use verdict=chg with summary exactly "proposed revision".';
+    const instructions = stage === 'determination'
+      ? 'Make your own determination on every part of the workload. Explain your proposed outcome, rationale, and any evidence gaps. Use the frozen evidence packet. This is an independent pass; peer results are withheld.'
+      : stage === 'escalation'
+        ? 'Review the entire workload and each competing view. Recommend a resolution, explain what would change your mind, and identify the proposal or revisions you support.'
+          + (protocol ? ' Choose on the evidence and constraints. Address remaining dissent and distinguish blockers from acceptable tradeoffs.' : '')
+        : protocol && stage === 'discussion'
+          ? 'Discuss how to implement the work. Address every materially different approach by job handle. State its strongest case, compare it against the same requirements and evidence, and ask the other seats direct questions where appropriate. Give a concrete objection or test that would change your view. You can change your mind or combine ideas. If you offer a complete revised implementation, describe it and use verdict=ok with summary exactly "revised proposal". Otherwise report your analysis with verdict=chg. There is no vote in this round.'
+          : `${protocol ? 'Reply directly to prior reviewer responses and their strongest objections. Explain why you retained or changed your position, which tradeoffs decide it, and how the materially different approaches fared. The number of seats that initially favored an approach is immaterial. If you find two choices materially equivalent and favor them, endorse the first of those choices in the list. ' : ''}Review the entire workload and respond to the other reviewers. Identify material disagreement. To support a proposal unconditionally, make the final chk summary exactly support= followed by one of ${choices.join(', ')} and set verdict=ok. If none works or your support is conditional, explain why and end with verdict=chg or blk.`;
+    const stableEvidence = experimentalPrompt === true || experimentalPrompt === 'stable' || experimentalPrompt === 'combined';
+    const route = adapter(model.route)!;
+    const paid = route.capabilities.billing === 'paid';
+    const { job } = this.op_job_submit(actor, {
+      project_id: room.project_id, task_id: room.task_id, route: model.route, intent: 'review', eff: seat.eff,
+      model: model.model, ...(model.effort ? { effort: model.effort } : {}), ...(model.task ? { task: model.task } : {}),
+      protocol: 'air', repair: 'off', mode: 'advice',
+      ...(reasoning ? { reasoning_mode: reasoning.mode } : {}),
+      ...(workload.cwd ? { cwd: workload.cwd } : {}), cost: paid ? 'paid' : 'sub',
+      ...(paid ? { max_cost_usd: SPEND_DOWN_MAX_USD, purpose: 'Whole-workload group review', deliverable: 'Independent assessment or group discussion' } : {}),
+      prompt: prefix + transcript + `\n\nYour seat: ${seat.seat}. ${instructions}${protocol && stage === 'final' ? remainingDisagreement : ''}${asksOwner} Do not use need or contact other agents directly. Finish with one AIR chk verdict.`,
+    }, { trigger: 'room', wakeDepth: 1, roomId: room.id, roomRound: workload.number,
+      frozenEvidence: { id: workload.evidence_id, content: evidence },
+      options: { workload: workload.id, group_phase: stage, seat: seat.seat, group_expected: model.model,
+        ...(reasoning ? { reasoning_mode_source: reasoning.source } : {}),
+        ...(model.quotaFallback ? { group_expected_effort: model.effort, group_quota_fallback: true } : {}),
+        ...(quorum ? { group_quorum: quorum } : {}),
+        ...(stage === 'final' && followUp ? { group_followup: true } : {}),
+        ...(stableEvidence ? { experimental_group_prompt: true, evidence_nonce: sha256(evidence).slice(0, 32) } : {}),
+        ...(transcript ? { room_transcript_range: [prefix.length, prefix.length + transcript.length] } : {}) } });
+    this.emit('job', 'job_submit', job.id, actor.id);
+    return job.id;
+  }
+
+  private publishGroupJobs(room: Json, workload: GroupWorkload, state: WorkloadState, ids: string[]): void {
+    for (const id of ids) {
+      if (state.published.includes(id)) continue;
+      const job = this.job(id), seat = job.options.seat;
+      const air = job.options?.air;
+      const result = this.groupJobText(job);
+      const acp = job.options.cli?.transport === 'acp';
+      const unverified = acp && !hasAntigravityReceipt(job);
+      const model = unverified ? job.options.model_evidence?.configured_model ?? job.model : job.reported_model;
+      const effort = unverified ? job.options.model_evidence?.configured_effort ?? job.resolved_eff : job.options.reported_effort;
+      const provenance = acp ? unverified ? ' (served model unverified)' : ' (Antigravity execution record)' : '';
+      const phase = job.options.group_followup ? 'focused follow-up' : job.options.group_phase;
+      const label = `Workload ${workload.number} · ${phase} · ${seat} · ${job.route} / ${model ?? 'model unconfirmed'}${provenance} · effort ${effort ?? job.resolved_eff ?? 'unavailable'}`;
+      const failure = this.groupJobFailure(job);
+      if (failure && job.status === 'completed') this.db.prepare("UPDATE jobs SET consult_verdict='none' WHERE id=?").run(id);
+      if (!failure) recordConsultOutcome(this.db, id, SYSTEM_ACTOR.id);
+      const message = this.insertMessage({ id: randomUUID(), project_id: room.project_id, task_id: room.task_id, discussion_id: room.id,
+        sender_id: `seat:${seat}`, recipients: [], type: 'post',
+        body: `${label}\n${failure ?? (result.length > 12000 ? result.slice(0, 12000) + '\n[Full retained reply in job details]' : result)}`, reply_to: null, evidence: [this.handleOf('j', id)!],
+        confidence: air?.ok && typeof air.p === 'number' ? air.p : null, created_at: now() });
+      this.emit('message', 'room_post', message.id, SYSTEM_ACTOR.id);
+      if (!failure) {
+        this.releaseGroupOutput(room, job);
+        this.emit('job', 'group_reply_released', id, SYSTEM_ACTOR.id);
+      }
+      state.published.push(id);
+    }
+  }
+
+  private groupJobText(job: Json): string {
+    const result = job.options?.output_artifact ? this.artifactContent(job.options.output_artifact) ?? job.result : this.heldGroupOutput(job) ?? job.result;
+    const body = String(result ?? '');
+    const headers = [...body.matchAll(/^\s*@air1\b/gm)];
+    return redactSecrets(body.slice(0, headers.at(-1)?.index ?? body.length).replace(/\s*```\s*$/, '').trim());
+  }
+
+  private heldGroupOutput(job: Json): string | undefined {
+    if (job.options?.output_artifact) return undefined;
+    const digest = job.options?.group_output_hash;
+    const file = typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest)
+      ? path.join(this.home, 'artifacts', digest)
+      : job.options?.group_output_held ? path.join(this.home, 'sealed-group-outputs', job.id + '.txt') : null;
+    return file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
+  }
+
+  private releaseGroupOutput(room: Json, job: Json, rejected = false): void {
+    const held = this.heldGroupOutput(job);
+    const output = held === undefined ? undefined : this.storeArtifact(room.project_id, SYSTEM_ACTOR.id,
+      `${this.handleOf('j', job.id)}-output.txt`, 'job_output', held, 'job_output');
+    const lost = !output && (job.options.group_output_hash || job.options.group_output_held);
+    this.mergeJobOptions(job.id, { posted: true, ...(rejected ? { group_rejected: true } : {}),
+      ...(output ? { output_artifact: output.id } : {}), ...(lost ? { group_result_truncated: true } : {}) });
+  }
+
+  private groupJobFailure(job: Json): string | null {
+    if (job.status !== 'completed') return String(job.error ?? job.status).slice(0, 300);
+    if (job.options.cli?.transport === 'acp' ? !hasAntigravityReceipt(job) : job.options.model_evidence?.served_model === null)
+      return job.options.model_evidence?.reason
+        ? `The adapter did not supply a verified served model (${String(job.options.model_evidence.reason).slice(0, 120)}). The completed answer remains available.`
+        : 'The adapter did not supply a verified served model. The completed answer remains available.';
+    if (!matchesReviewModel(job.options.group_expected, job.reported_model)) return `Expected ${job.options.group_expected}; provider reported ${job.reported_model ?? 'no model'}.`;
+    if ((job.options?.group_quorum || job.options?.group_phase === 'escalation') && job.req_eff !== 'max' && job.options.reported_effort) {
+      const expected = job.options.group_expected_effort ?? (job.req_eff === 'med' ? 'medium' : job.req_eff);
+      const reported = job.options.reported_effort === 'med' ? 'medium' : job.options.reported_effort;
+      if (reported !== expected) return `Expected ${expected} effort; provider reported ${reported}.`;
+    }
+    if (!job.options?.air?.ok || !job.consult_verdict || job.consult_verdict === 'none' || !this.groupJobText(job)) return 'No valid determination or verdict.';
+    return null;
+  }
+
+  private groupCanReplace(job: Json): boolean {
+    if (job.status === 'completed') return true; // A definitive reply was received and recorded.
+    if (job.status !== 'failed') return false;
+    if (openAIPrepaidRefused(job)) return true;
+    const error = String(job.error ?? '');
+    if (error === 'ONE_OFF_ROUTE_UNCONFINED') return true;
+    if (error.startsWith('HELPER_BLOCKED:')) return !/^HELPER_BLOCKED: duplicate_(?:request|scope_unresolved)$/.test(error)
+      && !job.helper_job_id && (job.cost_usd == null || Number(job.cost_usd) === 0);
+    if (!job.started_at || job.options?.settled?.to === 'failed') return true;
+    return /^(?:QUOTA_EXHAUSTED|AG_POOL_EXHAUSTED|ACP_BEFORE_SUBMISSION|HELPER_LAUNCH_FAILED_BEFORE_SUBMISSION|MODEL_EFFORT_UNAVAILABLE|GROUP_MODEL_NO_LONGER_ELIGIBLE|ROUTE_UNAVAILABLE|ROUTE_EXECUTABLE_NOT_FOUND|MODEL_SELECTION_UNVERIFIED|MODEL_UNAVAILABLE|CODEX_SUBSCRIPTION_UNAVAILABLE|ACP_BINARY_UNAVAILABLE|AG_NO_OPEN_POOL|WORKER_ROUTE_GATED|ACL_REQUIRED|LAUNCH_FAILED|SPAWN_FAILED_BEFORE_SUBMISSION|CONTEXT_FAILED|BUDGET_TOO_LOW|API_BUDGET_BLOCKED)(?:\b|:)/.test(error);
+  }
+
+  private advanceGroupWorkload(workload: GroupWorkload): void {
+    const room = this.discussion(workload.room_id);
+    const state = JSON.parse(workload.state) as WorkloadState;
+    if (state.clarification) return;
+    if (this.antigravityGroupProbe && state.seats.some(slot => !slot.missing
+        && (slot.seat.route === antigravityAdapter.capabilities.id || slot.model?.route === antigravityAdapter.capabilities.id))) {
+      const status = this.ensureAntigravityGroupReceipt(room);
+      if (status === 'pending') return;
+      const note = 'Antigravity: verified executable or receipt qualification unavailable. Trying eligible replacement reviewers.';
+      if (status === 'unavailable' && !state.notes.includes(note)) state.notes.push(note);
+    }
+    const evidence = this.artifactContent(workload.evidence_id);
+    if (evidence === undefined) {
+      this.finishGroupWorkload(room, workload, state, 'Blocked: the frozen evidence packet is unavailable.');
+      return;
+    }
+    const active = (id: string) => !['failed','completed','cancelled'].includes(this.job(id).status);
+    const groupJob = (id: string) => this.job(id);
+    const recordApiExhaustion = (job: Json) => {
+      if (state.preferOpenAIApi && openAIPrepaidRefused(job)) state.openAIApiExhausted = true;
+    };
+    const determinations = () => state.seats.flatMap(s => s.determination && s.model && !s.missing ? [s.determination] : []);
+    const save = (phase: GroupWorkload['phase']) => {
+      const next = json(state);
+      if (phase !== workload.phase || next !== workload.state)
+        this.db.prepare('UPDATE group_workloads SET phase=?,state=? WHERE id=?').run(phase, next, workload.id);
+    };
+    const askOwner = (ids: string[]): boolean => {
+      if (!state.protocol) return false;
+      const questions = ids.flatMap(id => {
+        const job = groupJob(id);
+        if (this.groupJobFailure(job) || job.consult_verdict !== 'blk') return [];
+        const question = /^clarify:\s*(\S[\s\S]*)$/i.exec(job.options.air?.summary ?? '')?.[1];
+        return question ? [{ seat: job.options.seat, question: redactSecrets(question) }] : [];
+      });
+      if (!questions.length) return false;
+      const handle = this.handleOf('g', room.id)!;
+      const requested = questions.map(entry => `${entry.seat}: ${entry.question}`).join('\n');
+      const body = `${handle}@w${workload.number} needs your clarification before review can continue.\n${requested}`;
+      const message = this.insertMessage({ id: randomUUID(), project_id: room.project_id, task_id: room.task_id,
+        discussion_id: room.id, sender_id: SYSTEM_ACTOR.id, recipients: [], type: 'post', body, reply_to: null,
+        evidence: ids.map(id => this.handleOf('j', id)!), confidence: null, created_at: now() });
+      state.clarification = { message: message.id, questions: [...new Set(questions.map(entry => entry.question))] };
+      save(workload.phase);
+      const ref = this.handleOf('m', message.id)!;
+      this.postSystemMessage(room.project_id, room.task_id, room.owner, `${body}\nReply with dpost g=${handle} reply=${ref}.`, [handle, ref], null);
+      return true;
+    };
+    const discussionData = (ids: string[], compact = false) => ids.map(id => {
+      const job = groupJob(id);
+      const reply = this.groupJobFailure(job) ?? this.groupJobText(job);
+      const summary = redactSecrets(job.options?.air?.summary ?? '');
+      return `[${this.handleOf('j', id)} · ${job.options.seat} · ${job.route} / ${presentJob(job).reported_model ?? 'unconfirmed'}]\n${compact && reply.length > 2400 ? compactReview(reply, summary) : reply}\nRecorded verdict: ${job.consult_verdict ?? 'none'} ${summary}`;
+    }).join('\n\n');
+    const escalate = (discussionIds: string[]): boolean => {
+      if (this.antigravityGroupProbe?.() === 'pending') return true;
+      const reviewed = [...(state.proposals ?? determinations()), ...discussionIds].flatMap(id => {
+        const tier = modelPricing(groupJob(id).reported_model)?.tier;
+        return tier == null ? [] : [tier];
+      });
+      const highest = state.quorum ? Math.max(...(reviewed.length ? reviewed : [3])) : Math.max(...state.seats.filter(s => !s.missing).map(s => s.model?.tier ?? 0));
+      const tried = state.escalationTried ??= [];
+      const models = this.groupModels(room, workload, state, 'med', true).filter(m => m.tier > highest && !tried.includes(modelKey(m)))
+        .sort((a, b) => b.tier - a.tier || Number(adapter(a.route)?.capabilities.billing === 'paid') - Number(adapter(b.route)?.capabilities.billing === 'paid'));
+      if (state.preferOpenAIApi) preferOpenAIApi(models, model => model.route, (api, cli) => api.tier === cli.tier);
+      const transcript = discussionData([...new Set([...(state.proposals ?? determinations()), ...determinations(), ...discussionIds])])
+        + (state.quorum ? '\n\n' + this.groupTally(state) : '');
+      const claims = new Map<string, string>();
+      for (const id of new Set([...determinations(), ...(state.proposals ?? []), ...(state.finalProposals ?? [])])) {
+        const job = groupJob(id);
+        const handle = this.handleOf('j', id);
+        if (handle && !this.groupJobFailure(job)) claims.set(handle, job.options.seat);
+      }
+      const evidenceHandle = this.handleOf('a', workload.evidence_id);
+      const qualifiedBlocker = state.hasProEvidence && state.followUp && state.quorum
+        && (state.votes?.filter(vote => vote.job).length ?? 0) >= state.quorum
+        && state.votes?.some(vote => {
+          if (!vote.job) return false;
+          const job = groupJob(vote.job);
+          if (this.groupJobFailure(job) || job.consult_verdict !== 'blk') return false;
+          const refs = proEscalationReferences(job.options.air.summary ?? '');
+          if (!refs || refs.evidence !== evidenceHandle) return false;
+          const [first, second] = refs.claims.map(handle => claims.get(handle));
+          return !!first && !!second && first !== second;
+        });
+      for (const model of models) {
+        tried.push(modelKey(model));
+        const reasoning = model.route !== PREPAID_ROUTE_PREFERENCE.primary ? undefined
+          : !qualifiedBlocker ? { mode: 'standard' as const, source: 'technical escalation without qualifying evidence links' }
+          : openAIReasoningModeError(model.model, 'pro', this.home, this.validationOptions?.openaiHelper)
+            ? { mode: 'standard' as const, source: 'selected model has no registered Pro support' }
+            : { mode: 'pro' as const, source: 'evidence-backed group escalation' };
+        try {
+          state.escalation = this.queueGroupJob(room, workload, model, { seat: 'escalation', route: model.route, eff: 'med', role: null },
+            evidence, 'escalation', transcript, [], reasoning);
+          state.priorDiscussion = discussionIds;
+          save('escalation');
+          return true;
+        } catch (error) {
+          if (!(error instanceof CommonsError) || error.status >= 500) throw error;
+          state.notes.push(`Escalation: ${model.route}/${model.model} skipped (${error.code}).`);
+        }
+      }
+      return false;
+    };
+    const reserve = (slot: ReviewSeat, candidate: ReviewModel) => state.seats.some(other => other !== slot && !other.missing &&
+      (other.model ? other.model.maker === candidate.maker ||
+        (other.model.route === candidate.route && !other.model.quotaFallback && !candidate.quotaFallback) :
+        adapter(other.seat.route)?.capabilities.family === candidate.maker
+        && (adapter(slot.seat.route)?.capabilities.family !== candidate.maker || state.seats.indexOf(other) < state.seats.indexOf(slot))));
+    const failures: string[] = [];
+    if (workload.phase === 'determination') {
+      for (const slot of state.seats) {
+        if (slot.missing || (slot.determination && active(slot.determination))) continue;
+        if (slot.determination) {
+          const job = groupJob(slot.determination), failure = this.groupJobFailure(job);
+          if (!failure) continue;
+          recordApiExhaustion(job);
+          state.notes.push(`${slot.seat.seat}: ${this.handleOf('j', job.id)} ${failure}`);
+          failures.push(job.id);
+          if (job.status === 'completed' && (job.options.cli?.transport === 'acp' ? !hasAntigravityReceipt(job) : !job.reported_model || job.options.model_evidence))
+            state.unverifiedRoutes = [...new Set([...(state.unverifiedRoutes ?? []), job.route])];
+          if (slot.replacedUnverifiedAntigravity || !this.groupCanReplace(job)) { slot.missing = failure; continue; }
+          if (job.status === 'completed' && job.options.cli?.transport === 'acp' && !hasAntigravityReceipt(job))
+            slot.replacedUnverifiedAntigravity = true;
+          delete slot.determination; delete slot.model;
+        }
+        const intendedFamily = adapter(slot.seat.route)?.capabilities.family;
+        const models = this.groupModels(room, workload, state, slot.seat.eff)
+          .filter(m => (!m.quotaFallback || m.maker === intendedFamily) && !reserve(slot, m) && !slot.tried.includes(modelKey(m)));
+        const priority = (m: ReviewModel) => m.route === slot.seat.route || m.quotaFallback
+          || (state.preferOpenAIApi && intendedFamily === 'openai' && m.maker === 'openai') ? 0
+          : adapter(m.route)?.capabilities.billing === 'paid' ? 2 : 1;
+        models.sort((a, b) => priority(a) - priority(b));
+        if (state.preferOpenAIApi) preferOpenAIApi(models, model => model.route);
+        for (const model of models) {
+          slot.tried.push(modelKey(model));
+          try { slot.determination = this.queueGroupJob(room, workload, model, slot.seat, evidence, 'determination', '', []); }
+          catch (error) {
+            if (!(error instanceof CommonsError) || error.status >= 500) throw error;
+            state.notes.push(`${slot.seat.seat}: ${model.route}/${model.model} skipped (${error.code}).`);
+            continue;
+          }
+          slot.model = model;
+          if (model.quotaFallback) state.notes.push(`${slot.seat.seat}: ${model.route}/${model.model} filled the seat because the direct route was out of usage.`);
+          break;
+        }
+        if (!slot.determination) slot.missing = 'No eligible distinct model can review the shared evidence.';
+      }
+      this.publishGroupJobs(room, workload, state, failures);
+      const ids = determinations();
+      if (ids.some(active)) { save('determination'); return; }
+      this.publishGroupJobs(room, workload, state, ids);
+      if (askOwner(ids)) return;
+      if (state.quorum) {
+        state.proposals ??= ids;
+        if (state.proposals.length < state.quorum) {
+          state.votes = state.seats.map(slot => ({ seat: slot.seat.seat, proposal: null, missing: !!slot.missing }));
+          if (state.protocol) {
+            this.finishGroupWorkload(room, workload, state, 'Unresolved: too few independent reviewers for quorum.');
+          } else if (!escalate([])) {
+            this.finishGroupWorkload(room, workload, state, 'Unresolved: too few independent determinations for quorum and no eligible higher-tier model.');
+          }
+          return;
+        }
+        const phase = state.protocol && state.resume === 'final' ? 'final' : 'discussion';
+        const choices = (phase === 'final' ? state.finalProposals! : state.proposals).map(id => this.handleOf('j', id)!);
+        const compact = !state.protocol && (state.experimentalPrompt === true || state.experimentalPrompt === 'compact' || state.experimentalPrompt === 'combined');
+        const transcript = discussionData([...state.proposals, ...(phase === 'final' ? state.priorDiscussion ?? [] : [])], compact);
+        for (const slot of state.seats.filter(s => !s.missing && s.model && !s.discussion)) {
+          const effort = state.discussionEffort ?? 'med';
+          const model = this.groupModels(room, workload, state, effort).find(candidate => modelKey(candidate) === modelKey(slot.model!));
+          try {
+            if (!model) fail('GROUP_MODEL_NO_LONGER_ELIGIBLE', 409);
+            slot.discussion = this.queueGroupJob(room, workload, model!, { ...slot.seat, eff: effort }, evidence, phase, transcript, choices);
+          } catch (error) {
+            if (!(error instanceof CommonsError) || error.status >= 500) throw error;
+            state.notes.push(`${slot.seat.seat}: ${phase} could not start (${error.code}).`);
+            if (state.protocol && (error.code === 'PROMPT_TOO_LARGE' || state.followUp)) {
+              slot.missing = error.code === 'PROMPT_TOO_LARGE'
+                ? 'The shared evidence and full discussion exceed the seat prompt limit.'
+                : 'The original reviewer could not join the focused follow-up (' + error.code + ').';
+              continue;
+            }
+            delete slot.model; delete slot.determination;
+          }
+        }
+        save(phase);
+        return;
+      }
+      if (ids.length < 2) { this.finishGroupWorkload(room, workload, state, 'Blocked: fewer than two independent determinations.'); return; }
+      // All seats get exactly the same roster of independent proposals, even after a replacement.
+      const phase = state.resume ?? 'discussion';
+      const peerIds = [...ids, ...(phase === 'final' && state.escalation ? [state.escalation] : [])];
+      const choices = peerIds.map(id => this.handleOf('j', id)!);
+      const transcript = discussionData([...ids, ...(phase === 'final' ? (state.priorDiscussion ?? []) : []),
+        ...(phase === 'final' && state.escalation ? [state.escalation] : [])]);
+      let refused = false;
+      this.db.exec('SAVEPOINT group_discussion');
+      for (const slot of state.seats) delete slot.discussion;
+      for (const slot of state.seats.filter(s => !s.missing && s.model)) {
+        try { slot.discussion = this.queueGroupJob(room, workload, slot.model!, slot.seat, evidence, phase, transcript, choices); }
+        catch (error) {
+          if (!(error instanceof CommonsError) || error.status >= 500) throw error;
+          state.notes.push(`${slot.seat.seat}: discussion could not start (${error.code}).`);
+          delete slot.model; delete slot.determination;
+          refused = true;
+        }
+      }
+      if (refused) {
+        // No reviewer has seen this transcript. Replace ineligible seats before launching a valid new roster.
+        this.db.exec('ROLLBACK TO group_discussion; RELEASE group_discussion');
+        for (const slot of state.seats) delete slot.discussion;
+        state.resume = phase;
+        save('determination');
+        return;
+      }
+      this.db.exec('RELEASE group_discussion');
+      save(phase);
+      return;
+    }
+    const discussionIds = state.seats.flatMap(s => !s.missing && s.discussion ? [s.discussion] : []);
+    if (workload.phase === 'escalation') {
+      if (state.escalation && active(state.escalation)) return;
+      const escalation = state.escalation ? groupJob(state.escalation) : undefined;
+      if (!escalation || this.groupJobFailure(escalation)) {
+        if (escalation) {
+          recordApiExhaustion(escalation);
+          this.publishGroupJobs(room, workload, state, [escalation.id]);
+        }
+        // A definitive refusal can precede the one actual escalation. A completed or uncertain run cannot be replaced here.
+        if (escalation?.status === 'failed' && this.groupCanReplace(escalation) && escalate(state.priorDiscussion ?? [])) return;
+        this.finishGroupWorkload(room, workload, state, 'Unresolved: higher-tier consultation was unavailable or returned no usable review.');
+        return;
+      }
+      this.publishGroupJobs(room, workload, state, [escalation.id]);
+      if (state.quorum) {
+        state.recommendation = { job: this.handleOf('j', escalation.id)!, text: this.groupJobText(escalation) };
+        const hasMajority = state.protocol && state.votes?.some(vote => vote.proposal
+          && state.votes!.filter(peer => peer.proposal === vote.proposal).length >= state.quorum!);
+        this.finishGroupWorkload(room, workload, state, (hasMajority ? 'Reviewer concerns remain.' : 'No quorum.')
+          + ' Higher-tier recommendation recorded; the group disagreement remains open.');
+        return;
+      }
+      state.resume = 'final';
+      save('determination');
+      return;
+    }
+    if (discussionIds.some(active)) return;
+    this.publishGroupJobs(room, workload, state, discussionIds);
+    if (askOwner(discussionIds)) return;
+    let replacementNeeded = state.seats.some(s => !s.missing && !s.discussion);
+    for (const slot of state.seats.filter(s => !!s.discussion)) {
+      const job = groupJob(slot.discussion!), failure = this.groupJobFailure(job);
+      if (!failure) continue;
+      recordApiExhaustion(job);
+      state.notes.push(`${slot.seat.seat}: ${this.handleOf('j', job.id)} ${failure}`);
+      if (job.status === 'completed' && (job.options.cli?.transport === 'acp' ? !hasAntigravityReceipt(job) : !job.reported_model || job.options.model_evidence))
+        state.unverifiedRoutes = [...new Set([...(state.unverifiedRoutes ?? []), job.route])];
+      if (state.protocol && workload.phase === 'final') {
+        slot.missing = failure;
+        continue;
+      }
+      if (slot.replacedUnverifiedAntigravity || !this.groupCanReplace(job)) slot.missing = failure;
+      if (job.status === 'completed' && job.options.cli?.transport === 'acp' && !hasAntigravityReceipt(job))
+        slot.replacedUnverifiedAntigravity = true;
+      delete slot.determination; delete slot.discussion; delete slot.model;
+      replacementNeeded = true;
+    }
+    if (replacementNeeded) {
+      state.resume = workload.phase === 'final' ? 'final' : 'discussion';
+      save('determination');
+      return;
+    }
+    if (state.quorum) {
+      if (state.protocol && workload.phase === 'discussion') {
+        state.priorDiscussion = discussionIds;
+        const revisions = discussionIds.filter(id => {
+          const job = groupJob(id);
+          return job.consult_verdict === 'ok' && job.options.air.summary?.trim().toLowerCase() === 'revised proposal';
+        });
+        state.finalProposals = [...state.proposals!, ...revisions];
+        for (const slot of state.seats) delete slot.discussion;
+        state.resume = 'final';
+        save('determination');
+        return;
+      }
+      const choices = (state.finalProposals ?? state.proposals ?? []).map(id => this.handleOf('j', id)!);
+      state.votes = state.seats.map(slot => {
+        const job = slot.discussion && !slot.missing ? groupJob(slot.discussion) : undefined;
+        return { seat: slot.seat.seat, job: job ? this.handleOf('j', job.id)! : undefined, missing: !!slot.missing,
+          proposal: job?.consult_verdict === 'ok' ? proposalChoice(job.options.air.summary, choices) : null };
+      });
+      const winner = choices.find(choice => state.votes!.filter(vote => vote.proposal === choice).length >= state.quorum!);
+      const dissent = state.protocol && winner ? state.votes.filter(vote => vote.job && vote.proposal !== winner) : [];
+      const concerns = dissent.map(vote => `${vote.seat} (${vote.job}): ${vote.proposal ? 'supports ' + vote.proposal : 'withheld support'}`);
+      const unresolved = dissent.some(vote => !vote.proposal);
+      if (winner && !unresolved) {
+        this.finishGroupWorkload(room, workload, state, `Agreed by quorum: proposal ${winner}.${concerns.length ? '\nRecorded dissent: ' + concerns.join(', ') + '.' : ''}`);
+        return;
+      }
+      if (!state.protocol) {
+        if (!escalate(discussionIds)) this.finishGroupWorkload(room, workload, state, 'Unresolved: no quorum and no eligible higher-tier model.');
+        return;
+      }
+      const availableReplies = state.votes.filter(vote => vote.job).length;
+      if (!state.followUp && availableReplies >= state.quorum) {
+        const revisions = discussionIds.filter(id => {
+          const job = groupJob(id);
+          return job.consult_verdict === 'chg' && job.options.air?.summary?.trim().toLowerCase() === 'proposed revision';
+        });
+        state.priorDiscussion = [...(state.priorDiscussion ?? []), ...discussionIds];
+        state.finalProposals = [...(state.finalProposals ?? []), ...revisions];
+        state.followUp = true;
+        delete state.votes;
+        for (const slot of state.seats) delete slot.discussion;
+        save('determination');
+        return;
+      }
+      const needsTechnicalReview = state.followUp && availableReplies >= state.quorum && discussionIds.some(id => {
+        const job = groupJob(id);
+        return !this.groupJobFailure(job) && job.consult_verdict === 'blk' && /^escalate:\s*\S/i.test(job.options.air?.summary ?? '');
+      });
+      if (needsTechnicalReview && escalate([...(state.priorDiscussion ?? []), ...discussionIds])) return;
+      this.finishGroupWorkload(room, workload, state, unresolved
+        ? `Unresolved: proposal ${winner} reached quorum but reviewer concerns remain. ${concerns.join(', ')}.`
+        : availableReplies < state.quorum
+          ? 'Unresolved: too few reviewer replies for quorum.'
+          : needsTechnicalReview
+            ? 'Unresolved: the focused follow-up left a technical question and no eligible higher-tier model was available.'
+            : 'Unresolved: reviewers remain divided after the focused follow-up.');
+      return;
+    }
+    const choices = [...determinations(), ...(workload.phase === 'final' && state.escalation ? [state.escalation] : [])].map(id => this.handleOf('j', id)!);
+    const votes = discussionIds.map(id => {
+      const job = groupJob(id);
+      return job.consult_verdict === 'ok' ? proposalChoice(job.options.air.summary, choices) : null;
+    });
+    if (votes.length >= 2 && votes[0] && votes.every(v => v === votes[0])) {
+      const partial = state.seats.some(s => s.missing);
+      this.finishGroupWorkload(room, workload, state, `${partial ? 'Partial agreement' : 'Agreed'}: the participating reviewers support proposal ${votes[0]}.`);
+      return;
+    }
+    if (workload.phase === 'final') {
+      this.finishGroupWorkload(room, workload, state, 'Unresolved: the reviewers still disagree after the higher-tier consultation.');
+      return;
+    }
+    if (escalate(discussionIds)) return;
+    this.finishGroupWorkload(room, workload, state, 'Unresolved: no eligible higher-tier model was available.');
+  }
+
+  private finishGroupWorkload(room: Json, workload: GroupWorkload, state: WorkloadState, result: string): void {
+    const missing = state.seats.flatMap(s => s.missing ? [`${s.seat.seat}: ${s.missing}`] : []);
+    const outcome = [result, ...(state.quorum ? [this.groupTally(state)] : []), ...missing].join('\n');
+    if (state.quorum) {
+      const unreleased = this.db.prepare(`SELECT id FROM jobs WHERE room_id=? AND room_round=?
+        AND status IN ('failed','cancelled','completed') AND json_extract(options,'$.group_quorum') IS NOT NULL
+        AND coalesce(json_extract(options,'$.posted'),0)=0`).all(room.id, workload.number);
+      for (const { id } of unreleased) this.releaseGroupOutput(room, this.job(id), true);
+    }
+    this.db.prepare("UPDATE group_workloads SET phase='done',state=?,outcome=?,finished_at=? WHERE id=?").run(json(state), outcome, now(), workload.id);
+    this.db.prepare("UPDATE discussions SET room_status='idle' WHERE id=?").run(room.id);
+    this.touch(room.project_id);
+    const handle = this.handleOf('g', room.id)!;
+    this.emit('discussion', 'room_status', room.id, SYSTEM_ACTOR.id);
+    this.postSystemMessage(room.project_id, room.task_id, room.owner, `${handle}@w${workload.number} ${workload.name}\n${outcome}`, [handle], null);
+  }
+  private groupTally(state: WorkloadState): string {
+    const votes = state.votes?.map(v => `${v.seat}: ${v.proposal ?? (v.missing ? 'missing' : v.job ? 'no support' : 'no vote')}`).join(', ');
+    return `Quorum: ${state.quorum} of ${state.seats.length} configured seats${votes ? `. Votes: ${votes}.` : '.'}`;
+  }
   op_discussion_post(actor: Actor, input: Json): Json {
     const discussion = this.discussion(input.discussion_id);
     if (discussion.status !== 'open') fail('DISCUSSION_CLOSED', 409);
     const replyTo = optText(input.reply_to, 'reply_to', 256);
     if (replyTo && !this.db.prepare('SELECT 1 FROM messages WHERE id=? AND discussion_id=?').get(replyTo, discussion.id)) fail('MESSAGE_NOT_FOUND', 404);
+    const body = text(input.body, 'body');
+    const workload = replyTo && discussion.room_mode === 'whole' ? this.db.prepare(
+      "SELECT * FROM group_workloads WHERE room_id=? AND phase<>'done' AND json_extract(state,'$.clarification.message')=?"
+    ).get(discussion.id, replyTo) as unknown as GroupWorkload | undefined : undefined;
+    if (workload) {
+      if (actor.id !== discussion.owner && actor.role !== 'operator') fail('OWNER_REQUIRED', 403);
+      const answer = text(body, 'clarification', 8000);
+      checkSecrets('group clarification', answer);
+      const previous = this.artifactContent(workload.evidence_id);
+      if (previous === undefined) fail('ARTIFACT_NOT_FOUND', 404, 'The group evidence is unavailable.');
+      const state = JSON.parse(workload.state) as WorkloadState;
+      const questions = state.clarification!.questions.join('\n');
+      const content = `${previous}\n\nOwner clarification\n${questions}\nAnswer: ${answer}`;
+      if (Buffer.byteLength(content) > MAX_ARTIFACT) fail('PROMPT_TOO_LARGE', 400, 'The clarified evidence exceeds the artifact limit.');
+      const evidence = this.storeArtifact(discussion.project_id, actor.id, `${this.handleOf('g', discussion.id)}-w${workload.number}-clarified-evidence.md`,
+        'group_evidence', content, 'group_evidence');
+      for (const slot of state.seats) {
+        delete slot.determination;
+        delete slot.discussion;
+        delete slot.model;
+        delete slot.missing;
+        slot.tried = [];
+      }
+      delete state.clarification;
+      delete state.resume;
+      delete state.proposals;
+      delete state.priorDiscussion;
+      delete state.finalProposals;
+      delete state.followUp;
+      delete state.votes;
+      this.db.prepare("UPDATE group_workloads SET phase='determination',evidence_id=?,state=? WHERE id=?")
+        .run(evidence.id, json(state), workload.id);
+    }
     return { message: this.insertMessage({ id: randomUUID(), project_id: discussion.project_id, task_id: discussion.task_id, discussion_id: discussion.id,
-      sender_id: actor.id, recipients: [], type: 'post', body: text(input.body, 'body'), reply_to: replyTo, evidence: list(input.evidence, 'evidence'), confidence: input.confidence, created_at: now() }) };
+      sender_id: actor.id, recipients: [], type: 'post', body, reply_to: replyTo, evidence: list(input.evidence, 'evidence'), confidence: input.confidence, created_at: now() }) };
   }
   op_discussion_close(actor: Actor, input: Json): Json {
     const discussion = this.discussion(input.discussion_id);
     if (discussion.owner !== actor.id && actor.role !== 'operator') fail('OWNER_REQUIRED', 403);
     if (discussion.status !== 'open') fail('DISCUSSION_CLOSED', 409);
     const outcome = text(input.outcome, 'outcome', 4096);
+    if (discussion.room_mode === 'whole' && discussion.room_status === 'running') {
+      const waiting = this.db.prepare("SELECT * FROM group_workloads WHERE room_id=? AND phase<>'done'")
+        .get(discussion.id) as unknown as GroupWorkload | undefined;
+      if (!waiting) return fail('ROOM_BUSY', 409, 'The current workload has not reached an outcome.');
+      const state = JSON.parse(waiting.state) as WorkloadState;
+      if (!state.clarification) return fail('ROOM_BUSY', 409, 'The current workload has not reached an outcome.');
+      delete state.clarification;
+      this.finishGroupWorkload(discussion, waiting, state, 'Closed by the owner while awaiting clarification. ' + outcome);
+    }
     this.db.prepare("UPDATE discussions SET status='closed',outcome=? WHERE id=?").run(outcome, discussion.id);
-    return { discussion: { ...discussion, status: 'closed', outcome } };
+    return { discussion: this.discussion(discussion.id) };
   }
   op_discussion_read(_actor: Actor, input: Json): Json {
     const discussion = this.discussion(input.discussion_id); delete discussion.seq;
@@ -857,13 +1693,17 @@ export class Store {
   private storeArtifact(projectId: string, actorId: string, name: string, kind: string, content: string | Buffer, event?: string): Json {
     let bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
     if (bytes.length > MAX_ARTIFACT) bytes = bytes.subarray(0, MAX_ARTIFACT);
-    const digest = sha256(bytes), file = path.join(this.home, 'artifacts', digest);
-    if (!fs.existsSync(file)) { fs.writeFileSync(file + '.tmp', bytes); fs.renameSync(file + '.tmp', file); }
+    const digest = this.writeArtifactBlob(bytes);
     const row = { id: randomUUID(), project_id: projectId, actor_id: actorId, name, kind, sha256: digest, bytes: bytes.length, created_at: now() };
     this.db.prepare('INSERT INTO artifacts(id,project_id,actor_id,name,kind,sha256,bytes,created_at) VALUES(?,?,?,?,?,?,?,?)')
       .run(row.id, row.project_id, row.actor_id, row.name, row.kind, row.sha256, row.bytes, row.created_at);
     if (event) this.emit('artifact', event, row.id, actorId);
     return row;
+  }
+  private writeArtifactBlob(bytes: Buffer): string {
+    const digest = sha256(bytes), file = path.join(this.home, 'artifacts', digest);
+    if (!fs.existsSync(file)) { fs.writeFileSync(file + '.tmp', bytes); fs.renameSync(file + '.tmp', file); }
+    return digest;
   }
   /** An artifact's text by ID or handle (the runner reads job context this way). */
   artifactContent(id: string): string | undefined {
@@ -906,6 +1746,7 @@ export class Store {
     }
     const job = this.jobRecord(id);
     if (!job || job.project_id !== projectId) return undefined;
+    if (sealedGroupResult(job.options)) return undefined;
     const artifact = job.options?.output_artifact;
     if (typeof artifact === 'string') return this.projectArtifactText(projectId, artifact);
     return typeof job.result === 'string' ? job.result : undefined;
@@ -917,7 +1758,7 @@ export class Store {
     this.validationOptions = options;
   }
   /** Resolve the same current native configuration for dispatch, route=auto, and history lookup. */
-  private resolveJobConfig(input: Json, route: string, profile: Json | undefined, intent: string, eff: string) {
+  private resolveJobConfig(input: Json, route: string, profile: Json | undefined, intent: string, eff: string, allowFallback = false) {
     const platform = adapter(route)!;
     const effective: Json = { ...input };
     if (profile) {
@@ -925,7 +1766,7 @@ export class Store {
       if (effective.effort === undefined && profile.native_effort !== null) effective.effort = profile.native_effort;
       for (const [key, value] of Object.entries(JSON.parse(profile.native_options) as Json)) if (effective[key] === undefined) effective[key] = value;
     }
-    let modelSource: string | import('./adapters/types.ts').ModelSourceFallback | undefined;
+    let modelSource: string | ModelSourceFallback | undefined;
     let error: string | undefined;
     if (platform.selectModel) {
       const tracksLatest = !profile || profile.tracks_latest === 1;
@@ -936,7 +1777,7 @@ export class Store {
         intent: intent as typeof INTENTS[number], eff: eff as typeof EFFORTS[number], tracksLatest, allowPremium: input.eff === 'max',
         model: optText(input.model, 'model', 128) ?? (seed ? seed.model : optText(effective.model, 'model', 128)),
         effort: optText(input.effort, 'effort', 32) ?? (seed ? seed.effort : optText(effective.effort, 'effort', 32)),
-        explicitModel: input.model != null, explicitEffort: input.effort != null,
+        explicitModel: input.model != null, explicitEffort: input.effort != null, allowFallback,
         ...(entitlements ? { entitledModels: entitlements.entitled, unentitledModels: entitlements.unentitled } : {}),
       }, state?.probe_state === 'verified' ? state.bin_version ?? null : null);
       if (choice.error !== undefined) error = choice.error;
@@ -946,30 +1787,74 @@ export class Store {
         modelSource = choice.source;
       }
     }
+    if (allowFallback && platform.capabilities.billing === 'paid' && typeof input.model === 'string' &&
+        /^[a-z0-9][a-z0-9._/-]*$/i.test(input.model) &&
+        platform.canSubstituteModel?.(input.model) !== false && !this.supersededModel(route, input.model)) {
+      const inventory = new Set(platform.activeModels?.({ home: this.home, options: this.validationOptions }));
+      const entitlements = this.modelEntitlements(route);
+      const available = (candidate: string) => inventory.has(candidate) &&
+        !entitlements.unentitled.has(candidate) && !this.supersededModel(route, candidate);
+      if (!available(input.model)) {
+        const alternatives = this.db.prepare(`SELECT DISTINCT native_model FROM platform_profiles
+          WHERE adapter_id=? AND eff=? AND enabled=1 AND native_model IS NOT NULL ORDER BY native_model`)
+          .all(route, eff) as Array<{ native_model: string }>;
+        const tier = modelPricing(input.model)?.tier ?? modelPricing(profile?.native_model)?.tier ?? 3;
+        const fallback = [profile?.native_model, ...alternatives.map(row => row.native_model)
+          .filter(candidate => (modelPricing(candidate)?.tier ?? Infinity) <= tier)
+          .sort((a, b) => (modelPricing(b)?.tier ?? 0) - (modelPricing(a)?.tier ?? 0))]
+          .find(candidate => typeof candidate === 'string' && available(candidate));
+        if (fallback) {
+          const effort = optText(effective.effort, 'effort', 32);
+          effective.model = fallback;
+          modelSource = { state: 'fallback', reason: 'requested model is unavailable in this route inventory',
+            requested: { model: input.model, effort }, used: { model: fallback, effort } };
+        }
+      }
+    }
     const model = error !== undefined ? null : optText(effective.model, 'model', 128) ?? (platform.selectModel ? null : platform.capabilities.defaultModel);
-    const effort = optText(effective.effort, 'effort', 32);
-    return { effective, model, effort, modelSource, error };
+    let effort = optText(effective.effort, 'effort', 32);
+    // Resolve an inherited effort before dispatch. A caller or operator pin keeps its exact selection.
+    if (platform.effectiveEffort && effort && !model && !effective.model_family && !effective.family &&
+        profile?.tracks_latest !== 0 && input.eff == null && input.effort == null) {
+      effort = effective.effort = platform.effectiveEffort(String(effective.task ?? intent), effort, this.home) ?? effort;
+    }
+    const supported = model ? platform.supportedEfforts?.(model, this.home) : undefined;
+    if (model && effort && supported && !supported.includes(effort)) {
+      const reason = `${model} does not support reasoning effort ${effort}; supported by Agent Commons: ${supported.join(', ') || 'none'}`;
+      const replacement = allowFallback && Object.hasOwn(EFFORT_MULTIPLIERS, effort)
+        ? compatibleEffort(supported, effort, eff === 'max' || (input.effort != null && isMaxEffort(effort)))
+        : undefined;
+      if (replacement) {
+        const prior = typeof modelSource === 'object' ? modelSource : undefined;
+        modelSource = { state: 'fallback', reason: prior ? `${prior.reason}; ${reason}` : reason,
+          requested: prior?.requested ?? { model, effort }, used: { model, effort: replacement } };
+        effort = effective.effort = replacement;
+      } else error = reason;
+    }
+    const strictRefusal = input.repair === 'off' && !model && !effective.model_family && !effective.family && effort
+      ? platform.strictEffortRefusal?.(effective.task ?? 'explain', effort, this.home, this)
+      : undefined;
+    return { effective, model, effort, modelSource, error: error ?? strictRefusal?.reason,
+      ...(strictRefusal && !error ? { errorCode: 'MODEL_UNAVAILABLE', effortCandidate: strictRefusal.used } : {}) };
   }
-  private jobConfiguration(input: Json, route: string, profile: Json | undefined, intent: string, eff: string) {
-    const { error, ...resolved } = this.resolveJobConfig(input, route, profile, intent, eff);
-    if (error !== undefined) return fail('INVALID_INPUT', 400, error);
+  private jobConfiguration(input: Json, route: string, profile: Json | undefined, intent: string, eff: string, allowFallback = false) {
+    const { error, errorCode, effortCandidate: _effortCandidate, ...resolved } = this.resolveJobConfig(input, route, profile, intent, eff, allowFallback);
+    if (error !== undefined) return fail(errorCode ?? 'INVALID_INPUT', 400, error);
     return resolved;
   }
-  /** `consult` is internal (never from callers): jobs Agent Commons starts itself record their trigger, depth and parent. */
-  op_job_submit(actor: Actor, input: Json, consult: { trigger?: string; wakeDepth?: number; parentJobId?: string; roomId?: string; roomRound?: number; options?: Json; repairOf?: string; spendDown?: boolean } = {}): Json {
-    const project = this.project(input.project_id);
-    const checkName = optText(input.check, 'check', 64);
-    const patchEdit = checkName !== null;
-    if (input.repair !== undefined && input.repair !== null && input.repair !== 'auto' && input.repair !== 'off')
-      fail('INVALID_INPUT', 400, 'repair must be auto or off');
-    const callerIntent = input.intent ?? null, callerEff = input.eff ?? null;
-    if (callerIntent !== null && !(INTENTS as readonly string[]).includes(callerIntent)) fail('INVALID_INPUT', 400, `intent must be one of ${INTENTS.join(', ')}`);
-    if (callerEff !== null && !(EFFORTS as readonly string[]).includes(callerEff)) fail('INVALID_INPUT', 400, `eff must be one of ${EFFORTS.join(', ')}`);
-    const mode = input.mode ?? (callerIntent === 'edit' ? 'edit' : 'advice');
-    if (patchEdit && (mode !== 'edit' || (input.protocol != null && input.protocol !== 'patch')
-      || input.tools != null || [true, 'yes', 'true', '1', 1].includes(input.shell)))
-      fail('INVALID_INPUT', 400, 'check requires mode=edit and the patch protocol; shell and tool sets are unavailable');
-    const taskId = this.optionalTask(project.id, input.task_id);
+  private buildJobContext(projectId: string, projectRoot: string, root: string, refs: string[], coverage?: ContextCoverage[]) {
+    if (refs.some(ref => ref.startsWith('diff:'))) this.assertJobRepository(projectId, root);
+    return refs.length ? buildContext(refs, {
+      root, deny: [this.home],
+      artifact: ref => this.projectArtifactText(projectId, ref),
+      task: ref => this.taskContext(projectId, ref),
+      job: ref => this.projectJobText(projectId, ref),
+      recall: query => this.recallContext(projectId, query),
+      graph: query => this.graphContext(projectRoot, query),
+    }, coverage) : null;
+  }
+  private jobEditScope(projectId: string, input: Json, mode: string) {
+    const taskId = this.optionalTask(projectId, input.task_id);
     const deps: TaskDependency[] = mode === 'edit' && taskId ? this.task(taskId).depends_on : [];
     this.requireTaskPrerequisites(deps);
     const paths = editScopes(list(input.edit_paths, 'edit_paths'));
@@ -978,8 +1863,8 @@ export class Store {
     const cwd = optText(input.cwd, 'cwd', 4096);
     let editBase: string | undefined, editRepository: string | undefined;
     if (hasGitDeps || paths.length) {
-      const root = this.approvedProjectRoot(project.id), selected = cwd ? resolveContextRoot(root, cwd, [this.home]) : root;
-      editRepository = this.assertJobRepository(project.id, selected);
+      const root = this.approvedProjectRoot(projectId), selected = cwd ? resolveContextRoot(root, cwd, [this.home]) : root;
+      editRepository = this.assertJobRepository(projectId, selected);
       if (hasGitDeps) {
         let base: EditBase | null = null;
         try { base = { root: selected, revision: commitAt(selected, 'HEAD') }; } catch { /* Report affected prerequisites below. */ }
@@ -987,6 +1872,51 @@ export class Store {
         editBase = base!.revision;
       }
     }
+    return { taskId, cwd, paths, editBase, editRepository };
+  }
+
+  private patchEditConfig(projectId: string, projectRoot: string, contextRoot: string, checkName: string, turns: number, editBase?: string) {
+    if (!Number.isInteger(turns) || turns < 1 || turns > 4) fail('INVALID_INPUT', 400, 'patch edit max_turns must be 1 to 4');
+    const check = resolvePatchCheck(this.home, projectRoot, checkName);
+    try {
+      const top = (cwd: string) => realDirectory(git(cwd, ['rev-parse', '--show-toplevel']));
+      const common = (cwd: string) => realDirectory(git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
+      const projectCommon = this.assertJobRepository(projectId, projectRoot);
+      this.assertJobRepository(projectId, contextRoot);
+      if (same(top(projectRoot) ?? '') !== same(projectRoot) || same(top(contextRoot) ?? '') !== same(contextRoot)
+        || !projectCommon || same(common(contextRoot) ?? '') !== same(projectCommon))
+        return fail('PATCH_BASE_OUTSIDE_PROJECT', 400, 'select the registered repository root or the root of one of its linked worktrees');
+      return { check: check.name, check_hash: sha256(json(check)), base: editBase ?? commitAt(contextRoot, 'HEAD'), turns };
+    } catch (error) {
+      if (error instanceof CommonsError) throw error;
+      return fail('PATCH_BASE_UNAVAILABLE', 400, 'patch edit jobs require a Git commit in the selected checkout');
+    }
+  }
+
+  /** Give one-shot paid reviews room for reasoning and an answer when the existing reservation ceiling allows it. */
+  private reviewOutputTokens(route: string, intent: string | null, model: string | null, effort: string | null,
+    promptChars: number, input: Json, ceiling = Number(input.max_cost_usd)): number | undefined {
+    if ((intent !== 'review' && intent !== 'deep') || input.mode === 'edit' || input.check || input.tools
+        || input.reasoning_mode === 'pro' || input.max_output_tokens != null || !(ceiling > 0 && Number.isFinite(ceiling))) return;
+    const platform = adapter(route);
+    if (platform?.capabilities.billing !== 'paid') return;
+    const estimate = platform.estimatedCost?.(model, effort, promptChars, { ...input, home: this.home,
+      openaiHelper: this.validationOptions?.openaiHelper, geminiHelper: this.validationOptions?.geminiHelper,
+      max_output_tokens: PAID_REVIEW_OUTPUT_TOKENS });
+    if (estimate?.basis === 'pricing' && estimate.worstCaseUsd !== undefined && estimate.worstCaseUsd <= ceiling
+        && (estimate.outputTokenLimit ?? 0) >= PAID_REVIEW_OUTPUT_TOKENS) return PAID_REVIEW_OUTPUT_TOKENS;
+  }
+
+  /** `consult` is internal (never from callers): jobs Agent Commons starts itself record their trigger, depth and parent. */
+  op_job_submit(actor: Actor, input: Json, consult: { trigger?: string; wakeDepth?: number; parentJobId?: string; roomId?: string; roomRound?: number; options?: Json; repairOf?: string; spendDown?: boolean; frozenEvidence?: { id: string; content: string } } = {}): Json {
+    const project = this.project(input.project_id);
+    const oneOffRoot = this.oneOffWorkspace(project);
+    const checkName = optText(input.check, 'check', 64);
+    const patchEdit = checkName !== null;
+    const { callerIntent, callerEff, mode } = jobRoutingInputs(input);
+    if (oneOffRoot) input = oneOffJobInput(input, mode, patchEdit);
+    const protocol = jobProtocol(input, mode, patchEdit);
+    const { taskId, cwd, paths, editBase, editRepository } = this.jobEditScope(project.id, input, mode);
     const workerMode = patchEdit ? 'advice' : mode;
     const selection = inferSelection({
       intent: callerIntent, eff: callerEff, mode, trigger: consult.trigger,
@@ -996,10 +1926,24 @@ export class Store {
     const { intent, eff } = selection;
     const profileIntent = patchEdit && intent === 'edit' ? 'code' : intent;
     const requiresProfile = selection.source !== 'inferred';
+    if (mode !== 'advice' && mode !== 'edit') fail('INVALID_INPUT', 400, 'mode must be advice or edit');
+    if (intent === 'edit' && mode !== 'edit') fail('INVALID_INPUT', 400, 'intent edit is an edit job; omit mode or set mode edit');
+    const projectRoot = oneOffRoot ?? this.approvedProjectRoot(project.id);
+    const prompt = text(input.prompt, 'prompt', 200000);
+    const refs = list(input.context_refs, 'context_refs');
+    if (oneOffRoot) this.checkOneOffContext(refs);
+    if (refs.length > 20) fail('INVALID_INPUT', 400, 'context_refs takes at most 20 refs');
+    const contextRoot = cwd ? resolveContextRoot(projectRoot, cwd, [this.home]) : projectRoot;
+    const fileRefs = patchEdit ? refs.filter(ref => /^(file|grep):/.test(ref)) : [];
+    const staticRefs = refs.filter(ref => !fileRefs.includes(ref));
+    const contextCoverage: ContextCoverage[] = [];
+    const resolveContext = () => consult.frozenEvidence?.content ?? this.buildJobContext(project.id, projectRoot, contextRoot, staticRefs, contextCoverage);
     const requestedRoute = input.route ?? DEFAULT_ROUTE;
+    let context = requestedRoute === 'auto' ? resolveContext() : null;
+    const hasRoomTranscript = Array.isArray(consult.options?.room_transcript_range);
     // Auto routing requires profiles only for caller-directed selections; an omitted route defaults to auto.
     const picked = requestedRoute === 'auto' ? this.pickRoute(actor, input, workerMode, requiresProfile ? profileIntent : null, requiresProfile ? eff : null,
-      patchEdit ? { ...selection, intent: profileIntent } : selection) : null;
+      patchEdit ? { ...selection, intent: profileIntent } : selection, { promptChars: workerPromptChars(prompt, protocol, context, hasRoomTranscript) }) : null;
     if (picked?.outcomeHistory) selection.reasons.push('outcome_history');
     if (picked?.workspaceReadPreferred) selection.reasons.push('workspace_read');
     if (picked?.allowanceDecided) selection.reasons.push(`allowance:${picked.allowance?.[picked.route] ?? 'held_back_scarce'}`);
@@ -1007,7 +1951,10 @@ export class Store {
     // The R line shows short names (api, ag), so a job may name a route either way; it is stored by its full ID.
     const platform = adapter(requested) ?? allAdapters().find(a => a.capabilities.short === requested)
       ?? fail('ROUTE_UNAVAILABLE', 400, `route must be auto or one of ${adapterIds().join(', ')} (or ${allAdapters().map(a => a.capabilities.short).join(', ')})`);
+    if (oneOffRoot) checkOneOffRoute(platform.capabilities);
     const route = platform.capabilities.id;
+    if (input.reasoning_mode !== undefined && route !== PREPAID_ROUTE_PREFERENCE.primary)
+      fail('REASONING_MODE_UNAVAILABLE', 400, 'reasoning_mode requires the OpenAI API route');
     const jobId = randomUUID();
     // Prepaid spend-down: auto routing (or a system caller that used it) chose a paid route for a job that named no
     // cost class. AC fills the spend fields; the purpose carries the job ID so the helper never sees a duplicate.
@@ -1017,19 +1964,16 @@ export class Store {
     if (spendDown) {
       // The spend-down ceiling always applies; a caller's own smaller ceiling is kept (rounded down to the cent), and
       // an invalid one is refused rather than replaced.
-      const given = input.max_cost_usd !== undefined && input.max_cost_usd !== null;
-      const callerMax = given ? Math.floor(Number(input.max_cost_usd) * 100) / 100 : NaN;
-      if (given && !(Number.isFinite(callerMax) && callerMax > 0))
+      const ceiling = spendDownCeiling(input.max_cost_usd);
+      if (!(Number.isFinite(ceiling) && ceiling > 0))
         fail('INVALID_INPUT', 400, 'max_cost_usd must be a positive amount of at least 0.01');
       const title = input.task_id ? (this.db.prepare('SELECT title FROM tasks WHERE id=?').get(this.optionalTask(project.id, input.task_id)) as Json | undefined)?.title : undefined;
       const summary = String(title ?? input.prompt ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
       input = { ...input,
-        max_cost_usd: (Number.isFinite(callerMax) && callerMax > 0 && callerMax < SPEND_DOWN_MAX_USD ? callerMax : SPEND_DOWN_MAX_USD).toFixed(2),
+        max_cost_usd: ceiling.toFixed(2),
         purpose: `prepaid grant spend-down: ${summary} [ac:${jobId.slice(0, 8)}]`,
         deliverable: 'Agent Commons job result' };
     }
-    if (mode !== 'advice' && mode !== 'edit') fail('INVALID_INPUT', 400, 'mode must be advice or edit');
-    if (intent === 'edit' && mode !== 'edit') fail('INVALID_INPUT', 400, 'intent edit is an edit job; omit mode or set mode edit');
     // Each adapter's declared limits are enforced here, so a new platform gets them without code of its own.
     const caps = platform.capabilities;
     if (!caps.modes.includes(workerMode)) fail('INVALID_INPUT', 400, `${route} jobs are ${caps.modes.join(' or ')} only`);
@@ -1037,7 +1981,6 @@ export class Store {
     const toolsName = optText(input.tools, 'tools', 64);
     const refusal = this.workerPolicy(route, toolsName, mode, patchEdit);
     if (refusal) fail(refusal, 403, workerPolicyMessage(refusal));
-    const projectRoot = this.approvedProjectRoot(project.id);
     const toolset = toolsName ? jobToolset(isBuiltinToolset(toolsName) ? null : loadManifest(this.home), toolsName, route, mode) : null;
     const minutes = input.timeout_minutes ?? caps.defaultTimeoutMinutes;
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) fail('INVALID_INPUT', 400, 'timeout_minutes must be 1-240');
@@ -1048,14 +1991,19 @@ export class Store {
     if (!profile && requiresProfile)
       fail('PROFILE_UNAVAILABLE', 400, `${route} has no enabled profile for intent=${reqIntent} eff=${reqEff}`);
     if (!profile) selection.reasons.push('no_profile');
-    const { effective, model, effort, modelSource } = this.jobConfiguration(input, route, profile, profileIntent, reqEff);
-    if (model) {
-      const newer = this.supersededModel(route, model);
-      if (newer) fail('MODEL_SUPERSEDED', 400, `${model} on ${route} is superseded by ${newer}; use ${newer} instead`);
+    const allowModelFallback = mode === 'advice' && input.repair !== 'off' && !consult.options?.workload && consult.trigger !== 'repair' && consult.trigger !== 'resume';
+    const { effective, model, effort, modelSource } = this.jobConfiguration(input, route, profile, profileIntent, reqEff, allowModelFallback);
+    for (const chosen of new Set([optText(input.model, 'model', 128), model])) {
+      const newer = chosen && this.supersededModel(route, chosen);
+      if (newer) fail('MODEL_SUPERSEDED', 400, `${chosen} on ${route} is superseded by ${newer}; use ${newer} instead`);
     }
     // The adapter checks the same resolved values that will be stored and dispatched.
     const options: Json = platform.validate(effective, { mode: workerMode, minutes, model, effort, options: this.validationOptions, home: this.home });
+    if (allowModelFallback && options.reasoning_mode !== 'pro') options.advice_model_fallback = true;
+    if (route === PREPAID_ROUTE_PREFERENCE.primary)
+      options.reasoning_mode_source = input.reasoning_mode === undefined ? 'default' : 'explicit';
     if (modelSource) {
+      if (typeof modelSource === 'object' && modelSource.requested) options.selection_fallback = modelSource;
       options.model_source = modelSource;
       options.cli_explicit_model = input.model != null;
       options.cli_explicit_effort = input.effort != null;
@@ -1063,6 +2011,7 @@ export class Store {
     if (picked) options.auto = {
       picked: picked.route,
       considered: picked.considered,
+      ...(picked.route === PREPAID_ROUTE_PREFERENCE.primary && input.model == null && input.effort == null && input.reasoning_mode === undefined ? { openai_credit_fallback: true } : {}),
       ...(picked.allowance ? { allowance: picked.allowance } : {}),
       ...(picked.workspaceReadPreferred ? { workspace_read_preferred: true } : {}),
       ...(picked.spendDown ? { spend_down: true } : {}),
@@ -1072,38 +2021,16 @@ export class Store {
     options.cost_class = costClass;
     if (toolset) options.toolset = toolset;
     const row = { id: jobId, project_id: project.id, task_id: taskId, route, mode,
-      prompt: text(input.prompt, 'prompt', 200000), model, effort,
+      prompt, model, effort,
       timeout_ms: minutes * 60000, status: 'queued', created_by: actor.id, created_at: now() };
     // Structured protocols add a primer; their output is checked, never applied by the store.
-    const protocol = patchEdit ? 'patch' : input.protocol ?? 'text';
-    if (protocol !== 'text' && protocol !== 'air' && protocol !== 'patch') fail('INVALID_INPUT', 400, 'protocol must be text, air or patch');
     if (protocol !== 'text') options.proto = protocol;
-    const primer = protocol === 'patch' ? AIR_PATCH_PRIMER : protocol === 'air' ? AIR_WORKER_PRIMER : '';
     // ctx=: the service resolves the context now (so a bad ref fails this call) and keeps it as an artifact.
-    const refs = list(input.context_refs, 'context_refs');
-    if (refs.length > 20) fail('INVALID_INPUT', 400, 'context_refs takes at most 20 refs');
     if (platform.capabilities.billing === 'paid' && refs.some(ref => ref.startsWith('diff:')))
       fail('CTX_NOT_ALLOWED', 400, 'paid routes take no diff context; name the files instead');
-    const contextRoot = cwd ? resolveContextRoot(projectRoot, cwd, [this.home]) : projectRoot;
     if (cwd) options.cwd = contextRoot;
-    if (refs.some(ref => ref.startsWith('diff:'))) this.assertJobRepository(project.id, contextRoot);
     if (patchEdit) {
-      const turns = input.max_turns ?? 2;
-      if (!Number.isInteger(turns) || turns < 1 || turns > 4) fail('INVALID_INPUT', 400, 'patch edit max_turns must be 1 to 4');
-      const check = resolvePatchCheck(this.home, projectRoot, checkName!);
-      let base: string;
-      try {
-        const top = (cwd: string) => realDirectory(git(cwd, ['rev-parse', '--show-toplevel']));
-        const common = (cwd: string) => realDirectory(git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
-        const projectCommon = this.assertJobRepository(project.id, projectRoot);
-        this.assertJobRepository(project.id, contextRoot);
-        if (same(top(projectRoot) ?? '') !== same(projectRoot) || same(top(contextRoot) ?? '') !== same(contextRoot)
-          || !projectCommon || same(common(contextRoot) ?? '') !== same(projectCommon))
-          return fail('PATCH_BASE_OUTSIDE_PROJECT', 400, 'select the registered repository root or the root of one of its linked worktrees');
-        base = editBase ?? commitAt(contextRoot, 'HEAD');
-      }
-      catch (error) { if (error instanceof CommonsError) throw error; return fail('PATCH_BASE_UNAVAILABLE', 400, 'patch edit jobs require a Git commit in the selected checkout'); }
-      options.patch_edit = { check: check.name, check_hash: sha256(json(check)), base, turns };
+      options.patch_edit = this.patchEditConfig(project.id, projectRoot, contextRoot, checkName!, input.max_turns ?? 2, editBase);
       options.repair_policy = 'off';
     }
     if (editBase) options.edit_base = editBase;
@@ -1113,32 +2040,23 @@ export class Store {
       options.edit_paths = paths;
     }
     if (warnings.length) options.overlap_warnings = warnings;
-    const fileRefs = patchEdit ? refs.filter(ref => /^(file|grep):/.test(ref)) : [];
-    const staticRefs = refs.filter(ref => !fileRefs.includes(ref));
     if (patchEdit) {
       buildContext(fileRefs, { root: contextRoot, deny: [this.home], artifact: () => undefined, task: () => undefined });
       options.patch_file_refs = fileRefs;
     }
-    const context = staticRefs.length ? buildContext(staticRefs, {
-      root: contextRoot,
-      deny: [this.home],
-      artifact: ref => this.projectArtifactText(project.id, ref),
-      task: ref => this.taskContext(project.id, ref),
-      job: ref => this.projectJobText(project.id, ref),
-      recall: query => this.recallContext(project.id, query),
-      graph: query => this.graphContext(projectRoot, query),
-    }) : null;
-    const promptChars = (primer ? primer.length + 2 : 0) + (context ? context.length + 2 : 0)
-      + (primer || context ? '@request\n'.length : 0) + row.prompt.length;
+    if (!picked) context = resolveContext();
+    const promptChars = workerPromptChars(prompt, protocol, context, hasRoomTranscript);
     if (promptChars > platform.capabilities.maxPromptChars)
       fail('PROMPT_TOO_LARGE', 400, `the worker prompt would be ${promptChars} characters; ${route} takes at most ${platform.capabilities.maxPromptChars}`);
+    const expandedOutput = this.reviewOutputTokens(route, reqIntent, model, effort, promptChars, effective);
+    if (expandedOutput !== undefined) options.max_output_tokens = expandedOutput;
     platform.checkBudget?.({
       model, effort, promptChars, options,
       input: { ...input, geminiHelper: this.validationOptions?.geminiHelper, ...(this.validationOptions?.openaiHelper ? { openaiHelper: this.validationOptions.openaiHelper } : {}) },
       home: this.home,
     });
     if (context || (patchEdit && refs.length)) options.ctx = refs;
-    if (input.repair === 'off' || platform.capabilities.automaticRepair === false) options.repair_policy = 'off';
+    if (input.repair === 'off' || options.reasoning_mode === 'pro' || platform.capabilities.automaticRepair === false) options.repair_policy = 'off';
     Object.assign(options, consult.options ?? {});
     options.selection = selection;
     this.db.prepare(`INSERT INTO jobs(id,project_id,task_id,route,mode,prompt,model,effort,timeout_ms,status,created_by,created_at,options,req_intent,req_eff,resolved_model,resolved_eff,
@@ -1146,9 +2064,12 @@ export class Store {
       .run(row.id, row.project_id, row.task_id, row.route, row.mode, row.prompt, row.model, row.effort, row.timeout_ms, row.status, row.created_by, row.created_at, json(options),
         reqIntent, reqEff, row.model, row.effort, consult.trigger ?? null, consult.wakeDepth ?? 0, consult.parentJobId ?? null, consult.roomId ?? null, consult.roomRound ?? null,
         consult.repairOf ?? null);
-    if (context) {
+    if (consult.frozenEvidence) {
+      this.mergeJobOptions(row.id, { ctx_artifact: consult.frozenEvidence.id, ctx_chars: context?.length ?? 0 });
+    } else if (context) {
       const art = this.storeArtifact(project.id, actor.id, `${this.handleOf('j', row.id)}-context.md`, 'job_context', context, 'job_context');
-      this.mergeJobOptions(row.id, { ctx_artifact: art.id, ctx_chars: context.length });
+      this.mergeJobOptions(row.id, { ctx_artifact: art.id, ctx_chars: context.length,
+        ctx_coverage: storedContextCoverage(contextCoverage, art.bytes) });
     }
     this.touch(project.id);
     return { job: briefJob(this.job(row.id)), ...(warnings.length ? { warnings } : {}) };
@@ -1185,19 +2106,51 @@ export class Store {
     // Room seats are bounded by the room (seats x rounds), so they do not use up the task's consults.
     const consults = Number((this.db.prepare("SELECT count(*) n FROM jobs WHERE task_id=? AND trigger IS NOT NULL AND trigger NOT IN ('room','resume','repair')").get(task.id) as Json).n);
     if (consults >= MAX_CONSULTS_PER_TASK) return skip('MAX_CONSULTS', `(${consults} of ${MAX_CONSULTS_PER_TASK} used)`);
-    const lastDiff = (this.db.prepare("SELECT options FROM jobs WHERE task_id=? AND options LIKE '%diff_artifact%' ORDER BY seq DESC LIMIT 1").get(task.id) as Json | undefined);
-    const diffArtifact = lastDiff ? JSON.parse(lastDiff.options).diff_artifact as string | undefined : undefined;
-    const input: Json = { project_id: task.project_id, task_id: task.id, route: 'auto', intent: 'review', eff: 'high', protocol: 'air',
-      context_refs: [`task:${taskHandle}`, ...(diffArtifact ? [`art:${this.handleOf('a', diffArtifact)}`] : [])],
+    const lastDiff = this.db.prepare("SELECT seq,base_revision,options FROM jobs WHERE task_id=? AND mode='edit' ORDER BY seq DESC LIMIT 1").get(task.id) as Json | undefined;
+    const diffOptions = lastDiff ? JSON.parse(lastDiff.options) : {};
+    const diffArtifact = diffOptions.diff_artifact as string | undefined;
+    const blob = diffArtifact ? this.db.prepare("SELECT bytes,sha256 FROM artifacts WHERE id=? AND project_id=? AND kind='diff'").get(diffArtifact, task.project_id) as Json | undefined : undefined;
+    const diffFile = blob && /^[a-f0-9]{64}$/.test(blob.sha256) ? path.join(this.home, 'artifacts', blob.sha256) : null;
+    // Leave room for the task, policy, and completion on the bounded subscription review routes.
+    const reviewByteLimit = 24 * 1024;
+    let prefixLines: number | null = null, readable = false;
+    const omitted: string[] = Array.isArray(diffOptions.diff_omitted_files) ? diffOptions.diff_omitted_files.slice(0, 8) : [];
+    if (diffFile && blob!.bytes >= 0 && blob!.bytes <= SAVED_DIFF_LIMIT) try {
+      if (fs.statSync(diffFile).size === blob!.bytes) {
+        const saved = fs.readFileSync(diffFile);
+        readable = saved.length === blob!.bytes && sha256(saved) === blob!.sha256;
+        if (readable && saved.length > reviewByteLimit) {
+          prefixLines = saved.subarray(0, reviewByteLimit).reduce((count, byte) => count + Number(byte === 10), 0);
+          let start = 0;
+          for (const section of diffSections(saved.toString('utf8'))) {
+            start += Buffer.byteLength(section);
+            if (start > reviewByteLimit && omitted.length < 8) omitted.push(diffSectionLabel(section));
+          }
+        }
+      }
+    } catch { /* Carry an unavailable-evidence receipt instead of failing the task transition. */ }
+    const diffHandle = readable ? this.handleOf('a', diffArtifact!) : null;
+    const diffRef = !diffHandle || prefixLines === 0 ? null : `art:${diffHandle}${prefixLines === null ? '' : `:1-${prefixLines}`}`;
+    const limited = !!blob && (diffOptions.diff_truncated === true || (diffOptions.diff_truncated === undefined && blob.bytes >= SAVED_DIFF_LIMIT));
+    const evidence = lastDiff ? ` Edit evidence from j${lastDiff.seq}, base ${lastDiff.base_revision ?? 'unknown'}.` : '';
+    const evidenceState = !lastDiff ? 'not_applicable' : !diffRef ? 'unavailable' : limited || prefixLines !== null ? 'partial' : 'complete';
+    const safeOmissions = omitted.map(label => redactSecrets(String(label)).replace(/[^a-zA-Z0-9_./ ?-]/g, '?').slice(0, 180));
+    const coverage = evidenceState === 'unavailable' ? ' Review patch evidence was unavailable or too large to include.'
+      : evidenceState === 'partial' ? ` Diff evidence is incomplete or may be incomplete.${prefixLines === null ? '' : ` The context contains only saved patch lines 1-${prefixLines}.`}${diffOptions.diff_omitted_count ? ` Sections omitted or only partly included at capture: ${diffOptions.diff_omitted_count}.` : ''}${safeOmissions.length ? ` Known omitted or partly included section labels (data): ${JSON.stringify(safeOmissions)}.` : ''}` : '';
+    const input: Json = { project_id: task.project_id, task_id: task.id, route: 'auto', cost: 'sub', intent: 'review', protocol: 'air',
+      context_refs: [`task:${taskHandle}`, ...(diffRef ? [diffRef] : [])],
       prompt: `Review task ${taskHandle}: does the work meet its objective and acceptance criteria? Correctness first. Name concrete problems `
-        + `(file and line where you can). verdict=ok if nothing needs changing, chg if changes are needed, blk if something blocks it.` };
+        + `(file and line where you can). verdict=ok when the available evidence supports acceptance, chg if changes are needed, blk when missing required evidence prevents a decision.${evidence}${coverage}`
+        + (evidenceState === 'partial' || evidenceState === 'unavailable' ? ' State the actual review scope and any unresolved evidence. Give no whole-patch approval based on partial evidence.' : '') };
     try {
       // The mover's family decides "another family"; the job itself is Agent Commons'.
       const picked = this.pickRoute(mover, input, 'advice', 'review', 'high');
       const family = adapter(picked.route)!.capabilities.family, moverFamily = this.actorFamily(mover.id);
       if (moverFamily !== null && family === moverFamily) return skip('NO_CROSS_FAMILY', `(only ${picked.considered.join(', ')} can take it)`);
       const job = this.op_job_submit(SYSTEM_ACTOR, { ...input, route: picked.route },
-        { trigger: 'auto_review', wakeDepth: 1, spendDown: picked.spendDown, options: { review_for: mover.id, auto: { picked: picked.route, considered: picked.considered } } }).job;
+        { trigger: 'auto_review', wakeDepth: 1, spendDown: picked.spendDown, options: { review_for: mover.id, review_source_seq: lastDiff?.seq,
+          review_evidence: { state: evidenceState, ref: diffRef, omitted: safeOmissions },
+          auto: { picked: picked.route, considered: picked.considered } } }).job;
       this.emit('job', 'job_submit', job.id, SYSTEM_ACTOR.id);
       return { job: job.id };
     } catch (error) {
@@ -1220,7 +2173,9 @@ export class Store {
     const body = job.status !== 'completed' ? `review ${handle} did not finish (${job.status}): ${String(job.error ?? 'no error recorded').slice(0, 300)}`
       : air?.ok && air.verdict ? `review ${handle} verdict=${air.verdict}${typeof air.p === 'number' ? ` p=${air.p}` : ''}: ${air.summary ?? '(no summary)'}`
       : `review ${handle} finished without a verdict (${air?.ok ? 'no verdict=' : air?.code ?? 'no block'}); see ${handle}`;
-    this.postSystemMessage(job.project_id, job.task_id, job.options.review_for, body, evidence, air?.ok && typeof air.p === 'number' ? air.p : null);
+    const scope = job.options.review_evidence?.state;
+    const note = scope === 'partial' || scope === 'unavailable' ? ` Saved patch evidence: ${scope}.` : '';
+    this.postSystemMessage(job.project_id, job.task_id, job.options.review_for, body + note, evidence, air?.ok && typeof air.p === 'number' ? air.p : null);
     this.mergeJobOptions(id, { reported: true });
   }
   // ---- yield and resume (Phase 5c) -------------------------------------------------
@@ -1251,7 +2206,7 @@ export class Store {
     if (target !== 'auto' && target.capabilities.billing === 'paid') return refuse('PAID_ROUTE');
     const handle = this.handleOf('j', id)!;
     const creator: Actor = { id: job.created_by, name: job.created_by, role: 'participant' };
-    const input: Json = { project_id: job.project_id, task_id: job.task_id, mode: 'advice', intent: 'deep', eff: need.eff ?? 'med', protocol: 'air',
+    const input: Json = { project_id: job.project_id, task_id: job.task_id, mode: 'advice', cost: 'sub', intent: 'deep', eff: need.eff ?? 'med', protocol: 'air',
       context_refs: need.ctx, cwd: job.options?.cwd,
       prompt: `A worker on job ${handle} asks: ${need.question}\nAnswer it directly and concretely; you have the context the worker named.` };
     try {
@@ -1273,9 +2228,12 @@ export class Store {
     if (refs.length > 20) return refuse('INVALID_INPUT');
     if (paid && refs.some(ref => ref.startsWith('diff:'))) return refuse('CTX_NOT_ALLOWED');
     try {
-      const projectId = job.project_id, projectRoot = this.approvedProjectRoot(projectId);
+      const projectId = job.project_id, oneOffRoot = this.oneOffWorkspace(this.project(projectId));
+      if (oneOffRoot) this.checkOneOffContext(refs);
+      const projectRoot = oneOffRoot ?? this.approvedProjectRoot(projectId);
       const root = o.cwd ? resolveContextRoot(projectRoot, o.cwd, [this.home]) : projectRoot;
       if (refs.some(ref => ref.startsWith('diff:'))) this.assertJobRepository(projectId, root);
+      const coverage: ContextCoverage[] = [];
       const context = buildContext(refs, {
         root,
         deny: [this.home],
@@ -1284,9 +2242,11 @@ export class Store {
         job: ref => this.projectJobText(projectId, ref),
         recall: query => this.recallContext(projectId, query),
         graph: query => this.graphContext(projectRoot, query),
-      });
+      }, coverage);
       const art = this.storeArtifact(projectId, SYSTEM_ACTOR.id, `${this.handleOf('j', job.id)}-need-context.md`, 'job_context', context, 'job_context');
-      this.mergeJobOptions(job.id, { need_ctx_artifact: art.id });
+      const needAdded = requested.filter(ref => !(o.ctx ?? []).includes(ref));
+      this.mergeJobOptions(job.id, { need_ctx_artifact: art.id, need_ctx_coverage: storedContextCoverage(coverage, art.bytes),
+        need_ctx_added: needAdded });
       if (paid) return refuse('PAID_ROUTE');
       if ((o.yields ?? 0) >= MAX_YIELDS) return refuse('MAX_YIELDS');
 
@@ -1298,7 +2258,7 @@ export class Store {
         timeout_minutes: Math.round(job.timeout_ms / 60000),
         prompt: `${job.prompt}\n\n@ctx_resolved ${handle} (${refs.length} refs): the requested context is now included in @ctx above. Continue the original request.`,
       }, { trigger: 'resume', wakeDepth: 0, parentJobId: job.parent_job_id ?? job.id, options: {
-        yields: (o.yields ?? 0) + 1, resumed_from: job.id,
+        yields: (o.yields ?? 0) + 1, resumed_from: job.id, need_ctx_added: needAdded,
       } }).job;
       this.emit('job', 'job_submit', continuation.id, SYSTEM_ACTOR.id);
       this.mergeJobOptions(job.id, { yield_done: true, next: continuation.id });
@@ -1352,32 +2312,71 @@ export class Store {
     if (job.mode !== 'advice') return refuse('EDIT_JOB');
     if (job.options?.next) return refuse('CHAINED');
     if (this.db.prepare('SELECT 1 FROM jobs WHERE repair_of=?').get(root.id)) return refuse('ALREADY_REPAIRED');
-    let correction = planCorrection(trigger, job);
+    const outputLimit = trigger.kind === 'truncated' ? adapter(job.route)?.estimatedCost?.(job.model, job.effort, 0, {
+      ...job.options, home: this.home, openaiHelper: this.validationOptions?.openaiHelper, geminiHelper: this.validationOptions?.geminiHelper,
+    })?.outputTokenLimit : undefined;
+    let correction = planCorrection(trigger, job, outputLimit);
     if ('refused' in correction) return refuse(correction.refused);
     const o = job.options ?? {}, handle = this.handleOf('j', id)!;
+    const previous = typeof job.result === 'string' && !!job.result.trim()
+      && (trigger.kind !== 'truncated' || (o.ctx?.length ?? 0) < 20);
+    const refs = [...new Set<string>([...(o.ctx ?? []), ...(previous ? [`job:${handle}`] : []),
+      ...(o.patch_check?.repair_ctx ? [`art:${this.handleOf('a', o.patch_check.repair_ctx)}`] : [])])];
+    if (trigger.kind === 'patch_unapplicable' && !o.patch_check?.repair_ctx) return refuse('NO_REPAIR_CONTEXT');
+    if (refs.length > 20) return refuse('CTX_FULL');
+    const prompt = repairPrompt(job.prompt, trigger, handle, previous);
     let targetRoute = job.route, failoverSpendDown = false;
+    const creditFallback = trigger.kind === 'api_credit_refused';
+    const modelFallback = correction.kind === 'api_model';
+    const preSubmission = creditFallback || modelFallback;
+    const frozenContext = preSubmission && typeof o.ctx_artifact === 'string' ? this.artifactContent(o.ctx_artifact) : undefined;
+    if (preSubmission && o.ctx_artifact && frozenContext === undefined) return refuse('NO_REPAIR_CONTEXT');
+    let replacement: Json = {};
+    let recoverySelection: ModelSourceFallback | undefined;
+    if (correction.kind === 'api_model') {
+      const profile = this.db.prepare('SELECT * FROM platform_profiles WHERE adapter_id=? AND intent=? AND eff=? AND enabled=1')
+        .get(job.route, correction.intent, correction.eff) as Json | undefined;
+      const selected = this.resolveJobConfig({ model: job.model, effort: job.effort }, job.route, profile, correction.intent, correction.eff, true);
+      if (!selected.model || selected.model === job.model || typeof selected.modelSource !== 'object' || !selected.modelSource.requested)
+        return refuse('NO_COMPATIBLE_MODEL');
+      replacement = { model: selected.model, effort: selected.effort, max_output_tokens: o.max_output_tokens };
+      recoverySelection = { ...selected.modelSource, reason: trigger.detail };
+    }
+    if (correction.kind === 'route_failover') {
+      const { to, intent, eff } = correction;
+      const { eligible } = this.evaluateRouteCandidates(SYSTEM_ACTOR, { cost: 'sub', context_refs: refs,
+        project_id: job.project_id, ...(o.toolset?.name ? { tools: o.toolset.name } : {}) }, 'advice', intent, eff,
+        undefined, { promptChars: workerPromptChars(prompt, o.proto ?? 'text', frozenContext ?? null) });
+      if (!eligible.some(route => route.id === to)) return refuse('NO_ELIGIBLE_ROUTE');
+      targetRoute = to;
+    }
     if (correction.kind === 'effort' || correction.kind === 'capability') {
-      const prevModel = job.resolved_model ?? job.model ?? null;
+      const prevModel = job.reported_model ?? job.resolved_model ?? job.model ?? null;
+      const prevTier = modelPricing(prevModel)?.tier;
       const prevEff = String(o.ag_effort_fit?.used ?? job.resolved_eff ?? job.effort ?? job.req_eff ?? 'med');
       const effectiveFor = (route: string, intent: string, eff: string, extra: Json = {}) => {
         const prof = this.db.prepare('SELECT * FROM platform_profiles WHERE adapter_id=? AND intent=? AND eff=? AND enabled=1').get(route, intent, eff) as Json | undefined;
         const cfg = this.resolveJobConfig(extra, route, prof, intent, eff);
         const taskHint = String(extra.task ?? (prof?.native_options ? JSON.parse(prof.native_options).task : undefined) ?? intent);
         const effUsed = adapter(route)?.effectiveEffort?.(taskHint, cfg.effort ?? eff, this.home) ?? cfg.effort ?? eff;
-        return { model: cfg.model ?? null, effort: String(effUsed) };
+        return { model: cfg.model, effort: String(effUsed), nativeEffort: cfg.effort, error: cfg.error };
       };
-      const sameAsPrev = (c: { model: string | null; effort: string }, kind: string) =>
-        c.model === prevModel && c.effort === prevEff && (c.model !== null || !!adapter(job.route)?.effectiveEffort || kind === 'effort');
+      const advances = (c: ReturnType<typeof effectiveFor>, kind: string) => !c.error && (kind === 'capability'
+        ? prevTier !== undefined && (modelPricing(c.model)?.tier ?? 0) > prevTier &&
+          (c.nativeEffort === null || c.effort === 'medium' || c.effort === 'med')
+        : c.model === (job.model ?? null) && EFFORT_MULTIPLIERS[c.effort] > EFFORT_MULTIPLIERS[prevEff] &&
+          EFFORT_MULTIPLIERS[c.effort] <= EFFORT_MULTIPLIERS.high);
       const extraTask = o.task ? { task: o.task } : {};
-      let resolved = effectiveFor(job.route, correction.intent, correction.eff, extraTask);
-      if (sameAsPrev(resolved, correction.kind) && correction.kind === 'effort') {
-        const stepped = planCorrection(trigger, { ...job, req_eff: 'max' });
+      const effortInputs = job.model ? { ...extraTask, model: job.model } : extraTask;
+      let resolved = effectiveFor(job.route, correction.intent, correction.eff, correction.kind === 'effort' ? effortInputs : extraTask);
+      if (!advances(resolved, correction.kind) && correction.kind === 'effort') {
+        const stepped = planCorrection(trigger, { ...job, req_eff: 'high' });
         if (!('refused' in stepped) && stepped.kind === 'capability') {
           const capResolved = effectiveFor(job.route, stepped.intent, stepped.eff, extraTask);
-          if (!sameAsPrev(capResolved, stepped.kind)) { correction = stepped; resolved = capResolved; }
+          if (advances(capResolved, stepped.kind)) { correction = stepped; resolved = capResolved; }
         }
       }
-      if (sameAsPrev(resolved, correction.kind)) {
+      if (!advances(resolved, correction.kind)) {
         if (adapter(job.route)?.capabilities.billing === 'paid') return refuse('NO_STRONGER_PROFILE');
         const reviewActorId = typeof o.review_for === 'string' ? o.review_for : job.created_by;
         const failoverActorRow = this.db.prepare('SELECT id, name, role FROM actors WHERE id=?').get(reviewActorId) as Actor | undefined;
@@ -1388,7 +2387,7 @@ export class Store {
           const picked = this.pickRoute(failoverActor, {
             // Only a job that itself omitted cost may fail over into prepaid spend-down; older jobs (no record) and
             // jobs with an explicit cost class stay on local and subscription routes, as before.
-            project_id: job.project_id, task_id: job.task_id, context_refs: o.ctx ?? [], prompt: job.prompt,
+            project_id: job.project_id, task_id: job.task_id, context_refs: refs, prompt, protocol: o.proto ?? 'text', cwd: o.cwd,
             ...(o.cost_class === 'omitted' ? {} : { cost: 'sub' }),
             ...(o.toolset?.name ? { tools: o.toolset.name } : {}),
           }, 'advice', failoverIntent, failoverEff, undefined, { excludeRoute: job.route });
@@ -1402,16 +2401,12 @@ export class Store {
         }
       }
     }
-    const previous = typeof job.result === 'string' && job.result.length > 0 && trigger.kind !== 'truncated';
-    const refs = [...new Set<string>([...(o.ctx ?? []), ...(previous ? [`job:${handle}`] : []),
-      ...(o.patch_check?.repair_ctx ? [`art:${this.handleOf('a', o.patch_check.repair_ctx)}`] : [])])];
-    if (trigger.kind === 'patch_unapplicable' && !o.patch_check?.repair_ctx) return refuse('NO_REPAIR_CONTEXT');
-    if (refs.length > 20) return refuse('CTX_FULL');
     // A paid repair spends only what is left of the caller's ceiling for this assignment (the attempt's known cost
     // is subtracted); with an unknown cost or nothing meaningful left there is no repair.
     let spend: Json = {};
     if (adapter(targetRoute)?.capabilities.billing === 'paid' && !failoverSpendDown) {
-      const ceiling = Number(o.max_cost_usd), spent = job.cost_usd == null || !String(job.cost_usd).trim() ? NaN : Number(job.cost_usd);
+      const ceiling = Number(o.max_cost_usd);
+      const spent = modelFallback ? 0 : job.cost_usd == null || !String(job.cost_usd).trim() ? NaN : Number(job.cost_usd);
       if (!Number.isFinite(ceiling) || !Number.isFinite(spent) || spent < 0) return refuse('UNKNOWN_SPEND');
       const left = Math.floor((ceiling - spent) * 1e6) / 1e6;
       if (left < 0.01) return refuse('BUDGET_SPENT');
@@ -1420,23 +2415,36 @@ export class Store {
     const input: Json = {
       project_id: job.project_id, task_id: job.task_id, route: targetRoute, mode: 'advice', protocol: o.proto ?? 'text', cwd: o.cwd,
       context_refs: refs, timeout_minutes: Math.round(job.timeout_ms / 60000), ...spend,
+      ...(creditFallback ? { cost: 'sub' } : {}),
       ...(targetRoute === job.route && o.task ? { task: o.task } : {}), ...(targetRoute === job.route && o.effort_reason ? { effort_reason: o.effort_reason } : {}),
       ...(o.toolset?.name ? { tools: o.toolset.name } : {}),
       // Output room changes nothing else: the same native model and effort. Otherwise the stepped profile decides.
       ...(correction.kind === 'output'
         ? { model: job.model ?? undefined, effort: job.effort ?? undefined, max_output_tokens: correction.maxOutputTokens,
-          ...(o.selection?.source !== 'inferred' ? { intent: job.req_intent ?? undefined, eff: job.req_eff ?? undefined } : {}) }
-        : { intent: correction.intent, eff: correction.eff }),
-      prompt: repairPrompt(job.prompt, trigger, handle, previous),
+          intent: job.req_intent ?? undefined, eff: job.req_eff ?? undefined }
+        : { intent: correction.intent, eff: correction.eff, ...replacement,
+          ...(correction.kind === 'effort' && job.model ? { model: job.model } : {}) }),
+      prompt,
     };
     // Inserting the repair and linking it from the attempt are one unit (a savepoint nests inside any caller
     // transaction); the event is published only after both are stored.
     let repairId: string;
     this.db.exec('SAVEPOINT job_repair');
     try {
-      repairId = this.op_job_submit(SYSTEM_ACTOR, input, { trigger: 'repair', wakeDepth: 0, parentJobId: root.id, repairOf: root.id, spendDown: failoverSpendDown,
-        options: { repair_from: id, repair_trigger: trigger.kind, correction } }).job.id;
-      this.mergeJobOptions(id, { repair: { trigger: trigger.kind, job: repairId, correction: correction.kind }, next: repairId });
+      const repairOptions = { trigger: 'repair', wakeDepth: 0, parentJobId: root.id, repairOf: root.id, spendDown: failoverSpendDown,
+        ...(frozenContext !== undefined ? { frozenEvidence: { id: o.ctx_artifact, content: frozenContext } } : {}),
+        options: { repair_from: id, repair_trigger: trigger.kind, correction } };
+      try { repairId = this.op_job_submit(SYSTEM_ACTOR, input, repairOptions).job.id; }
+      catch (error) {
+        if (trigger.kind !== 'truncated' || !previous || !(error instanceof CommonsError)
+            || !['BUDGET_TOO_LOW', 'PROMPT_TOO_LARGE', 'CTX_TOO_LARGE', 'CTX_SECRET'].includes(error.code)) throw error;
+        // Optional partial output must not prevent an otherwise affordable repair. The failed attempt still retains it.
+        this.db.exec('ROLLBACK TO SAVEPOINT job_repair');
+        repairId = this.op_job_submit(SYSTEM_ACTOR, { ...input, context_refs: o.ctx ?? [],
+          prompt: repairPrompt(job.prompt, trigger, handle, false) }, repairOptions).job.id;
+      }
+      this.mergeJobOptions(id, { repair: { trigger: trigger.kind, job: repairId, correction: correction.kind }, next: repairId,
+        ...(recoverySelection ? { recovery_selection_fallback: recoverySelection } : {}) });
       this.db.exec('RELEASE job_repair');
     } catch (error) {
       this.db.exec('ROLLBACK TO job_repair');
@@ -1518,8 +2526,10 @@ export class Store {
   /** Runner: an edit job's diff, kept as an artifact, with its short stat. */
   attachDiff(id: string, patch: string, stat: string): void {
     const job = this.job(id);
-    const art = this.storeArtifact(job.project_id, 'agent-commons', `${this.handleOf('j', id)}.diff`, 'diff', patch, 'job_diff');
-    this.mergeJobOptions(id, { diff_artifact: art.id, diff_stat: stat });
+    const saved = prepareSavedDiff(patch);
+    const art = this.storeArtifact(job.project_id, 'agent-commons', `${this.handleOf('j', id)}.diff`, 'diff', saved.patch, 'job_diff');
+    this.mergeJobOptions(id, { diff_artifact: art.id, diff_stat: stat, diff_base: job.base_revision, diff_bytes: saved.originalBytes,
+      diff_truncated: saved.truncated, diff_omitted_count: saved.omittedCount, diff_omitted_files: saved.omitted });
   }
   /** Runner: an API tool loop's transcript, kept as an artifact (tr= on the job line). */
   attachTranscript(id: string, content: string): void {
@@ -1545,13 +2555,15 @@ export class Store {
     // Receipt: the tool set and its definition hash (as air_get tools lists it), and the API tool loop's transcript.
     const tools = o.toolset?.name ? ` tools=${o.toolset.name}@${String(o.toolset.def_sha256 ?? o.toolset.sha256 ?? '').slice(0, 12)}` : '';
     return air + patch + need + tools + kv('need_ctx', a(o.need_ctx_artifact)) + kv('need_refused', o.need_refused) + kv('next', j(o.next)) + kv('diff', a(o.diff_artifact)) + kv('stat', o.diff_stat)
+      + kv('diff_bytes', o.diff_bytes) + kv('diff_truncated', typeof o.diff_truncated === 'boolean' ? Number(o.diff_truncated) : null)
+      + kv('diff_omitted', o.diff_omitted_count || null) + kv('base', o.diff_base)
       + kv('ctx', a(o.ctx_artifact)) + kv('out', a(o.output_artifact)) + kv('tr', a(o.transcript_artifact));
   }
   /** Runner: the job as stored (mode, workdir and base revision for the edit diff). */
   jobRecord(id: string): Json | undefined { const row = this.db.prepare('SELECT * FROM jobs WHERE id=?').get(id) as Json | undefined; return row ? jobRow(row) : undefined; }
   /** The prompt is shortened unless include_prompt is true: callers already have it, and it can be 200 KB. */
   op_job_status(_actor: Actor, input: Json): Json {
-    const job = this.job(input.job_id);
+    const job = presentJob(this.job(input.job_id));
     return { job: input.include_prompt === true ? job : briefJob(job) };
   }
   op_job_list(_actor: Actor, input: Json): Json {
@@ -1565,7 +2577,12 @@ export class Store {
   op_job_cancel(_actor: Actor, input: Json): Json {
     const job = this.job(input.job_id);
     if (job.status === 'queued') {
-      this.db.prepare("UPDATE jobs SET status='cancelled',finished_at=?,error='CANCELLED_BEFORE_START' WHERE id=? AND status='queued'").run(now(), job.id);
+      const at = now();
+      const closed = transitionQueueWait(job.options?.queue_wait, null, at, this.queueObserver);
+      this.db.prepare(`UPDATE jobs SET status='cancelled',finished_at=?,error='CANCELLED_BEFORE_START',
+        options=CASE WHEN ? IS NULL THEN options ELSE json_set(options,'$.queue_wait',json(?)) END
+        WHERE id=? AND status='queued'`).run(at, closed ? 1 : null, closed ? json(closed) : null, job.id);
+      this.emit('job', 'job_status', job.id, _actor.id);
     } else if (job.status === 'running') {
       this.db.prepare('UPDATE jobs SET cancel_requested=1 WHERE id=?').run(job.id);
     } else fail('JOB_FINISHED', 409, `job is ${job.status}`);
@@ -1581,24 +2598,45 @@ export class Store {
       }
       const running = this.db.prepare("SELECT route, count(*) n FROM jobs WHERE status='running' GROUP BY route").all() as Json[];
       const counts = Object.fromEntries(running.map(r => [r.route, Number(r.n)]));
-      if (running.reduce((sum, r) => sum + Number(r.n), 0) >= globalLimit) return null;
+      const atCapacity = running.reduce((sum, r) => sum + Number(r.n), 0) >= globalLimit;
+      const at = now();
       // A tool set limits its own jobs across every route (Blender: two processes).
-      const toolsetRunning = Object.fromEntries((this.db.prepare(`SELECT json_extract(options,'$.toolset.name') t, count(*) n FROM jobs
+      const toolsetRunning = atCapacity ? {} : Object.fromEntries((this.db.prepare(`SELECT json_extract(options,'$.toolset.name') t, count(*) n FROM jobs
         WHERE status='running' AND json_extract(options,'$.toolset.name') IS NOT NULL GROUP BY t`).all() as Json[]).map(r => [r.t, Number(r.n)]));
-      for (const candidate of this.db.prepare(`SELECT id,route,json_extract(options,'$.toolset.name') toolset,
-        json_extract(options,'$.toolset.max_concurrent') toolset_max, json_extract(options,'$.toolset.slot_locks') slot_locks FROM jobs WHERE status='queued'
-        AND NOT EXISTS (SELECT 1 FROM platform_state
-          WHERE adapter_id=jobs.route AND (last_update_result='running'
-            OR (cooldown_until>? AND json_type(jobs.options,'$.auto')='object')))
-        ORDER BY seq`).all(now()) as Json[]) {
-        if ((counts[candidate.route] ?? 0) >= (routeLimits[candidate.route] ?? 0)) continue;
-        if (candidate.toolset && (toolsetRunning[candidate.toolset] ?? 0) >= Number(candidate.toolset_max ?? 1)) continue;
-        // The server's own process slots (the Blender wrapper's two), which other apps share: wait while all are held.
-        if (candidate.slot_locks) {
-          const locks = JSON.parse(candidate.slot_locks) as string[];
-          if (locks.length && busySlots(locks) >= locks.length) continue;
+      const candidates = (atCapacity ? this.db.prepare(`
+        SELECT id,json_extract(options,'$.queue_wait') queue_wait FROM jobs WHERE status='queued'
+        AND (json_extract(options,'$.queue_wait.reason') IS NOT 'global_limit'
+          OR json_extract(options,'$.queue_wait.observer') IS NOT ?)
+        ORDER BY seq`).all(this.queueObserver) : this.db.prepare(`SELECT j.id,j.route,json_extract(j.options,'$.toolset.name') toolset,
+        json_extract(j.options,'$.toolset.max_concurrent') toolset_max, json_extract(j.options,'$.toolset.slot_locks') slot_locks,
+        json_extract(j.options,'$.queue_wait') queue_wait, json_extract(j.options,'$.workload') workload,
+        p.last_update_result='running' updating,
+        p.cooldown_until>? AND json_type(j.options,'$.auto')='object' cooldown
+        FROM jobs j LEFT JOIN platform_state p ON p.adapter_id=j.route
+        WHERE j.status='queued' ORDER BY j.seq`).all(at)) as Json[];
+      let saveWait: ReturnType<DatabaseSync['prepare']> | undefined;
+      for (const candidate of candidates) {
+        let reason: QueueWaitReason | null = atCapacity ? 'global_limit'
+          : candidate.updating ? 'route_update' : candidate.cooldown ? 'route_cooldown'
+          : (counts[candidate.route] ?? 0) >= (routeLimits[candidate.route] ?? 0) ? 'route_limit'
+          : candidate.toolset && (toolsetRunning[candidate.toolset] ?? 0) >= Number(candidate.toolset_max ?? 1) ? 'toolset_limit' : null;
+        if (!reason && candidate.workload && candidate.route === antigravityAdapter.capabilities.id && this.antigravityGroupProbe) {
+          const workload = this.groupWorkload(candidate.workload);
+          if (this.ensureAntigravityGroupReceipt(this.discussion(workload.room_id)) === 'pending') reason = 'route_update';
         }
-        this.db.prepare("UPDATE jobs SET status='running',started_at=? WHERE id=? AND status='queued'").run(now(), candidate.id);
+        // The server's own process slots (the Blender wrapper's two), which other apps share: wait while all are held.
+        if (!reason && candidate.slot_locks) {
+          const locks = JSON.parse(candidate.slot_locks) as string[];
+          if (locks.length && busySlots(locks) >= locks.length) reason = 'toolset_slots';
+        }
+        const previous = candidate.queue_wait ? JSON.parse(candidate.queue_wait) as QueueWait : undefined;
+        const changed = transitionQueueWait(previous, reason, at, this.queueObserver);
+        if (changed) {
+          saveWait ??= this.db.prepare("UPDATE jobs SET options=json_set(options,'$.queue_wait',json(?)) WHERE id=? AND status='queued'");
+          saveWait.run(json(changed), candidate.id);
+        }
+        if (reason) continue;
+        this.db.prepare("UPDATE jobs SET status='running',started_at=? WHERE id=? AND status='queued'").run(at, candidate.id);
         this.emit('job', 'job_status', candidate.id, 'agent-commons');
         return this.job(candidate.id);
       }
@@ -1609,6 +2647,14 @@ export class Store {
     const set = job.options?.toolset;
     const builtin = set?.builtin === 'project' && set.name === 'project' && set.server === 'builtin';
     return this.workerPolicy(job.route, set ? (builtin ? 'project' : 'external') : null, job.mode, !!job.options?.patch_edit);
+  }
+  groupDispatchRefusal(job: Json): string | null {
+    if (!job.options?.workload) return null;
+    const workload = this.groupWorkload(job.options.workload);
+    if (job.route === antigravityAdapter.capabilities.id && this.antigravityGroupProbe?.() === 'pending') return null;
+    const models = this.groupModels(this.discussion(workload.room_id), workload, JSON.parse(workload.state), job.req_eff,
+      job.options.group_phase === 'escalation');
+    return models.some(model => model.route === job.route && model.model === job.model) ? null : 'GROUP_MODEL_NO_LONGER_ELIGIBLE';
   }
   /** Called outside the queue's SQLite write transaction, including after asynchronous adapter probes. */
   queuedEditRefusal(job: Json): string | null {
@@ -1640,11 +2686,27 @@ export class Store {
     const allowed = ['status', 'workdir', 'branch', 'base_revision', 'pid', 'exit_code', 'result', 'changed_files', 'error', 'turns', 'finished_at', 'helper_job_id', 'cost_usd',
       'tokens_in', 'tokens_out', 'reported_model', 'adapter_version'];
     const extra: Json = {};
+    if (fields.status && fields.status !== 'queued' && fields.finished_at) {
+      const job = this.job(id);
+      const closed = job.status === 'queued'
+        ? transitionQueueWait(job.options?.queue_wait, null, fields.finished_at, this.queueObserver) : undefined;
+      if (closed) extra.queue_wait = closed;
+    }
+    if (fields.result_truncated === true) extra.group_result_truncated = true;
+    if (fields.usage_detail && typeof fields.usage_detail === 'object') {
+      extra.usage_detail = { ...this.job(id).options?.usage_detail };
+      for (const key of ['cached_input', 'cache_write_input', 'uncached_input', 'reasoning', 'output_excluding_reasoning', 'samples']) {
+        const count = usageCount(fields.usage_detail[key]);
+        if (count != null) extra.usage_detail[key] = count;
+      }
+    }
+    if (typeof fields.reported_effort === 'string' && /^[a-zA-Z0-9_-]{1,32}$/.test(fields.reported_effort))
+      extra.reported_effort = fields.reported_effort.toLowerCase();
     if (typeof fields.result === 'string') {
       const job = this.job(id);
       // Validate structured output before any result spill. Never apply it here.
       const proto = job.options?.proto;
-      if (!job.options?.patch_edit && (proto === 'air' || proto === 'patch')) extra.air = checkWorkerBlock(fields.result);
+      if (!job.options?.patch_edit && !isOutputLimited(fields.error) && (proto === 'air' || proto === 'patch')) extra.air = checkWorkerBlock(fields.result);
       if (!job.options?.patch_edit && proto === 'patch' && fields.status === 'completed') {
         let blocks: ReturnType<typeof parsePatchBlocks> | undefined;
         try { blocks = parsePatchBlocks(fields.result); extra.patch = summarizePatchBlocks(blocks); }
@@ -1667,7 +2729,15 @@ export class Store {
         }
       }
       // Output over the limit is kept whole as an artifact; the result keeps the head and the tail.
-      if (fields.result.length > RESULT_LIMIT) {
+      if (fields.result.length > RESULT_LIMIT && job.options?.workload) {
+        const bytes = Buffer.from(fields.result, 'utf8');
+        const stored = bytes.length > MAX_ARTIFACT ? Buffer.from(utf8Prefix(bytes, MAX_ARTIFACT), 'utf8') : bytes;
+        // The blob has no artifact row or handle until the workload releases this job.
+        extra.group_output_hash = this.writeArtifactBlob(stored);
+        extra.group_result_truncated = fields.result_truncated === true || bytes.length > MAX_ARTIFACT;
+        extra.output_bytes = bytes.length;
+        fields = { ...fields, result: fields.result.slice(0, 48 * 1024) + '\n[Preview; full retained output is released with the group results]\n' + fields.result.slice(-12 * 1024) };
+      } else if (fields.result.length > RESULT_LIMIT) {
         extra.output_bytes = Buffer.byteLength(fields.result, 'utf8');
         const art = this.storeArtifact(job.project_id, 'agent-commons', `${this.handleOf('j', id)}-output.txt`, 'job_output', fields.result, 'job_output');
         const handle = this.handleOf('a', art.id) ?? art.id, head = 48 * 1024, tail = 12 * 1024;
@@ -1678,12 +2748,22 @@ export class Store {
     }
     const keys = Object.keys(fields).filter(key => allowed.includes(key));
     if (Object.keys(extra).length) this.mergeJobOptions(id, extra);
-    if (keys.length) this.db.prepare(`UPDATE jobs SET ${keys.map(k => k + '=?').join(',')} WHERE id=?`)
-      .run(...keys.map(k => k === 'changed_files' ? json(fields[k]) : fields[k] ?? null), id);
+    const issueCode = fields.issue_signal ?? (['failed', 'needs_review'].includes(fields.status) ? fields.error : undefined);
+    const signal = jobIssueSignal(issueCode, now());
+    if (keys.length) {
+      const values = keys.map(k => k === 'changed_files' ? json(fields[k]) : fields[k] ?? null);
+      if (signal) {
+        this.db.prepare(`UPDATE jobs SET ${keys.map(k => k + '=?').join(',')},
+          issue_signals=CASE WHEN EXISTS (SELECT 1 FROM json_each(issue_signals)
+            WHERE CASE WHEN type='object' THEN json_extract(value,'$.code') END=json_extract(?,'$.code')) THEN issue_signals
+            ELSE json_insert(issue_signals,'$[#]',json(?)) END WHERE id=?`)
+          .run(...values, signal, signal, id);
+      } else this.db.prepare(`UPDATE jobs SET ${keys.map(k => k + '=?').join(',')} WHERE id=?`).run(...values, id);
+    }
     // Preserve the existing verdict field and record the same observation once, separately from acceptance.
     if (extra.air && fields.status === 'completed') {
       this.db.prepare('UPDATE jobs SET consult_verdict=? WHERE id=?').run(extra.air.ok && extra.air.verdict ? extra.air.verdict : 'none', id);
-      recordConsultOutcome(this.db, id, SYSTEM_ACTOR.id);
+      if (!this.job(id).options?.workload) recordConsultOutcome(this.db, id, SYSTEM_ACTOR.id);
     }
     // Wall-clock run time, from start to finish.
     if (keys.includes('finished_at')) this.db.prepare(`UPDATE jobs SET latency_ms=CAST(ROUND((julianday(finished_at)-julianday(started_at))*86400000) AS INTEGER)
@@ -1703,7 +2783,7 @@ export class Store {
       catch (error) { console.error(JSON.stringify({ event: 'store.repair_failed', job: id, error: String((error as Error)?.message ?? error).slice(0, 300) })); }
       this.emit('job', 'job_status', id, 'agent-commons');
       this.reportConsult(id);
-      this.roomProgress(id);
+      if (!this.job(id).options?.workload) this.roomProgress(id);
       this.wakeReport(id);
     }
     return this.job(id);
@@ -1725,6 +2805,9 @@ export class Store {
         .run(status, `SETTLED: ${text.slice(0, 300)} (was: ${String(job.error ?? 'none').slice(0, 300)})`, job.id);
       if (!changed.changes) fail('JOB_NOT_IN_REVIEW', 409, 'job changed while settling');
       this.mergeJobOptions(job.id, { settled: { at, by: operator, from: 'needs_review', to: status, reason: text.slice(0, 300) } });
+      if (job.options?.startup_worker?.state === 'unverified') {
+        this.mergeJobOptions(job.id, { startup_worker: { ...job.options.startup_worker, state: 'operator_resolved', resolved_at: at, by: operator } });
+      }
       this.emit('job', 'job_settle', job.id, operator);
       return this.job(job.id);
     });
@@ -1996,6 +3079,11 @@ export class Store {
     return poolMins.size ? Math.max(...poolMins.values()) : null;
   }
 
+  /** Confirmed exhaustion can authorize a different adapter's model fallback. */
+  routeUsageExhausted(route: string): boolean {
+    return this.routeQuotaState(route) === 0;
+  }
+
   /** Status surfaces use the same freshness rules as scheduling. */
   usageWindows(): import('./adapters/types.ts').UsageWindow[] {
     return (this.db.prepare('SELECT DISTINCT route FROM usage_windows ORDER BY route').all() as Json[])
@@ -2183,7 +3271,7 @@ export class Store {
    * see allowance.ts), recent success rate, and registry order.
    */
   private pickRoute(actor: Actor, input: Json, mode: string, intent: string | null, eff: string | null,
-    selection?: ReturnType<typeof inferSelection>, opts?: { excludeRoute?: string }): {
+    selection?: ReturnType<typeof inferSelection>, opts?: RouteCandidateOptions): {
     route: string; considered: string[]; outcomeHistory?: true; allowance?: Record<string, string>;
     allowanceDecided?: true; workspaceReadPreferred?: true; costTiebreak?: true; spendDown?: true;
   } {
@@ -2201,7 +3289,7 @@ export class Store {
     if (!incumbent) return baseline;
     const rate = (r: OutcomeCandidate, profile: Json) => {
       try {
-        const { model, effort: nativeEffort } = this.jobConfiguration(input, r.id, profile, task, effort);
+        const { model, effort: nativeEffort } = this.jobConfiguration(input, r.id, profile, task, effort, mode === 'advice' && input.repair !== 'off');
         return model == null ? null : acceptanceHistory(this.db, { route: r.id, intent: task, eff: effort, mode, model, nativeEffort }).rate;
       } catch {
         // Advisory evidence must not make a valid baseline unusable.
@@ -2228,9 +3316,8 @@ export class Store {
   }
 
   private evaluateRouteCandidates(actor: Actor, input: Json, mode: string, intent: string | null, eff: string | null,
-    selection?: ReturnType<typeof inferSelection>, opts?: { excludeRoute?: string }) {
-    // An omitted cost class means sub, plus prepaid spend-down when a grant is on track to go unused; an explicit
-    // cost=sub never reaches a paid route.
+    selection?: ReturnType<typeof inferSelection>, opts?: RouteCandidateOptions) {
+    // An omitted cost class permits eligible prepaid advice. Explicit subscription and local cost pins stay in their class.
     const costOmitted = input.cost === undefined || input.cost === null;
     const cost = input.cost ?? 'sub';
     if (!['local', 'sub', 'paid'].includes(cost)) fail('INVALID_INPUT', 400, 'cost must be local, sub or paid');
@@ -2238,9 +3325,26 @@ export class Store {
     const shell = [true, 'yes', '1', 'true', 1].includes(input.shell);
     const profileRequired = intent !== null || eff !== null;
     const profileIntent = selection?.intent ?? intent ?? (mode === 'edit' ? 'edit' : 'code'), profileEff = selection?.eff ?? eff ?? 'med';
-    const promptChars = typeof input.prompt === 'string' ? input.prompt.length : 0;
+    const ceiling = spendDownCeiling(input.max_cost_usd);
     const spendFields = input.max_cost_usd !== undefined && input.purpose !== undefined && input.deliverable !== undefined;
     const refs = Array.isArray(input.context_refs) ? input.context_refs : [];
+    const oneOff = opts?.newAdvice || (input.project_id != null && !!this.oneOffWorkspace(this.project(input.project_id)));
+    const requestedMode = input.mode ?? (input.intent === 'edit' ? 'edit' : 'advice');
+    const patchEdit = requestedMode === 'edit' && typeof input.check === 'string';
+    let context: string | null = null;
+    if (opts?.promptChars === undefined && input.project_id != null && refs.length) {
+      const project = this.project(input.project_id);
+      const oneOffRoot = this.oneOffWorkspace(project);
+      const contextRefs = list(input.context_refs, 'context_refs');
+      if (oneOffRoot) this.checkOneOffContext(contextRefs);
+      if (contextRefs.length > 20) fail('INVALID_INPUT', 400, 'context_refs takes at most 20 refs');
+      const projectRoot = oneOffRoot ?? this.approvedProjectRoot(project.id);
+      const root = input.cwd ? resolveContextRoot(projectRoot, input.cwd, [this.home]) : projectRoot;
+      context = this.buildJobContext(project.id, projectRoot, root,
+        patchEdit ? contextRefs.filter(ref => !/^(file|grep):/.test(ref)) : contextRefs);
+    }
+    const promptChars = opts?.promptChars
+      ?? workerPromptChars(typeof input.prompt === 'string' ? input.prompt : '', patchEdit ? 'patch' : input.protocol ?? 'text', context);
     const diffContext = refs.some((r: unknown) => String(r).startsWith('diff:'));
     const callerFamily = this.actorFamily(actor.id);
     const toolsetName = optText(input.tools, 'tools', 64);
@@ -2248,45 +3352,66 @@ export class Store {
     const needsWorkspaceRead = mode === 'advice' && refs.length === 0 && !toolsetName;
     type Candidate = ReturnType<Store['routeStatus']>[number] & {
       priority: number; success: number; order: number; lowQuota: number; allowance: Allowance;
-      workspaceMismatch: number; expectedCost: number; resolvedModel: string | null; resolvedEffort: string | null; spendDown: boolean;
+      workspaceMismatch: number; expectedCost: number; selectionFallback: number; resolvedModel: string | null; resolvedEffort: string | null; spendDown: boolean;
     };
     const skipped: string[] = [], eligible: Candidate[] = [];
     const hasProfiles = this.hasTable('platform_profiles'), hasState = this.hasTable('platform_state');
-    const requestedMode = input.mode ?? (input.intent === 'edit' ? 'edit' : 'advice');
-    const patchEdit = requestedMode === 'edit' && typeof input.check === 'string';
     const policyMode = patchEdit ? 'edit' : mode;
     for (const [order, r] of this.routeStatus().entries()) {
       const workerRefusal = this.workerPolicy(r.id, toolsetName, policyMode, patchEdit);
       if (workerRefusal) { skipped.push(`${r.short}:${workerRefusal}`); continue; }
-      const caps = adapter(r.id)!.capabilities;
+      const platform = adapter(r.id)!;
+      const caps = platform.capabilities;
       const quota = r.state === 'verified' && !r.cooldownUntil ? this.routeQuotaState(r.id) : null;
       const storedProfile = hasProfiles
         ? this.db.prepare('SELECT * FROM platform_profiles WHERE adapter_id=? AND intent=? AND eff=? AND enabled=1').get(r.id, profileIntent, profileEff) as Json | undefined
         : undefined;
       const profile = profileRequired ? storedProfile : { priority: 0 };
-      const resolvedCfg = hasProfiles || hasState ? this.resolveJobConfig(input, r.id, storedProfile, profileIntent, profileEff) : null;
-      const candidateModel = optText(input.model, 'model', 128) ?? resolvedCfg?.model ?? null;
-      const candidateEffort = optText(input.effort, 'effort', 32) ?? resolvedCfg?.effort ?? null;
-      const superseded = candidateModel ? this.supersededModel(r.id, candidateModel) : null;
+      const resolvedCfg = hasProfiles || hasState ? this.resolveJobConfig(input, r.id, storedProfile, profileIntent, profileEff, policyMode === 'advice' && input.repair !== 'off') : null;
+      const candidateModel = resolvedCfg ? resolvedCfg.model : optText(input.model, 'model', 128) ?? null;
+      const candidateEffort = resolvedCfg ? resolvedCfg.effort : optText(input.effort, 'effort', 32) ?? null;
+      const requestedModel = optText(input.model, 'model', 128);
+      const superseded = (requestedModel && this.supersededModel(r.id, requestedModel)) ||
+        (candidateModel && this.supersededModel(r.id, candidateModel));
+      const isPreferredApi = r.id === PREPAID_ROUTE_PREFERENCE.primary;
+      const preferOpenAI = isPreferredApi && !needsWorkspaceRead && input.model == null && input.effort == null
+        && this.prepaidGrantAvailable(r.id);
       const spendDown = costOmitted && r.billing === 'paid' && !spendFields && mode === 'advice' && !patchEdit && !diffContext
-        && this.prepaidSpendDownReady(r.id);
+        && (isPreferredApi ? preferOpenAI : this.prepaidSpendDownReady(r.id));
+      const knownOpenAIModel = !isPreferredApi || !input.model || [...(adapter(r.id)?.activeModels?.({
+        home: this.home, options: this.validationOptions,
+      }) ?? [])].includes(candidateModel ?? '');
+      const modeUnavailable = input.reasoning_mode !== undefined && (!isPreferredApi
+        || (input.reasoning_mode === 'pro' && (policyMode !== 'advice' || !!toolset))
+        || !!openAIReasoningModeError(candidateModel, input.reasoning_mode, this.home, this.validationOptions?.openaiHelper));
       const reason = opts?.excludeRoute === r.id ? 'excluded'
+        : modeUnavailable ? 'reasoning_mode_unavailable'
         : r.state !== 'verified' ? r.state : r.cooldownUntil ? 'cooldown' : quota !== null && quota <= 0 ? 'quota'
         : !caps.modes.includes(mode as 'advice' | 'edit') ? 'mode'
         : mode === 'edit' && shell && !caps.supportsShellInEdit ? 'no_shell' : !allowed.includes(r.billing) && !spendDown ? 'cost'
-        : r.billing === 'paid' && !spendFields && !spendDown ? 'spend_fields' : r.billing === 'paid' && diffContext ? 'ctx_diff'
-        : !profile ? 'no_profile' : superseded ? 'superseded' : promptChars > caps.maxPromptChars ? 'prompt_size'
-        : toolset && !toolset.routes.includes(r.id) ? 'no_tool' : null;
+        : oneOff && (r.billing === 'paid' || caps.oneOffAdvice === false) ? 'one_off' : r.billing === 'paid' && !spendFields && !spendDown ? 'spend_fields' : r.billing === 'paid' && diffContext ? 'ctx_diff'
+        : !profile ? 'no_profile' : superseded ? 'superseded' : resolvedCfg?.error ? 'model_effort_unavailable' : !knownOpenAIModel ? 'model_unavailable' : promptChars > caps.maxPromptChars ? 'prompt_size'
+        : input.timeout_minutes != null && Number(input.timeout_minutes) > caps.maxTimeoutMinutes ? 'timeout'
+        : toolset && !toolset.routes.includes(r.id) ? 'no_tool'
+        : toolsetName ? platform.toolsetUnavailable?.(toolsetName, this.platformState(r.id)) ?? null : null;
       if (reason) { skipped.push(`${r.short}:${reason}`); continue; }
+      if (spendDown && !(ceiling > 0)) fail('INVALID_INPUT', 400, 'max_cost_usd must be a positive amount of at least 0.01');
       const recent = this.db.prepare(`SELECT status FROM jobs WHERE route=? AND status IN ('completed','failed','needs_review') ${intent ? 'AND req_intent=?' : ''} ORDER BY seq DESC LIMIT 50`)
         .all(...[r.id, ...(intent ? [intent] : [])]) as Json[];
-      const profileOpts = storedProfile?.native_options ? JSON.parse(storedProfile.native_options) as Json : {};
+      const effective = resolvedCfg?.effective ?? input;
+      const expandedOutput = this.reviewOutputTokens(r.id, selection?.intent ?? intent, candidateModel, candidateEffort,
+        promptChars, effective, spendDown ? ceiling : Number(effective.max_cost_usd));
       const est = adapter(r.id)?.estimatedCost?.(candidateModel, candidateEffort, promptChars, {
-        ...profileOpts, ...input, home: this.home, geminiHelper: this.validationOptions?.geminiHelper,
+        ...effective, home: this.home, geminiHelper: this.validationOptions?.geminiHelper,
         ...(this.validationOptions?.openaiHelper ? { openaiHelper: this.validationOptions.openaiHelper } : {}), ...(toolset ? { toolset } : {}),
-        ...(spendDown && input.max_output_tokens === undefined ? { max_output_tokens: 8192 } : {}),
+        ...(r.billing === 'paid' ? { max_output_tokens: effective.max_output_tokens ?? expandedOutput ?? 8192 } : {}),
       });
-      if (spendDown && (est?.worstCaseUsd === undefined || est.worstCaseUsd > SPEND_DOWN_MAX_USD)) { skipped.push(`${r.short}:budget_ceiling`); continue; }
+      const explicitCeiling = Number(effective.max_cost_usd);
+      if ((spendDown && (est?.worstCaseUsd === undefined || est.worstCaseUsd > ceiling))
+        || (r.billing === 'paid' && !spendDown && explicitCeiling > 0 && est?.basis === 'pricing'
+          && est.worstCaseUsd !== undefined && est.worstCaseUsd > explicitCeiling)) {
+        skipped.push(`${r.short}:budget_ceiling`); continue;
+      }
       eligible.push({
         ...r,
         lowQuota: quota !== null && quota <= 15 ? 1 : 0,
@@ -2294,6 +3419,7 @@ export class Store {
         allowance: classifyAllowance(this.usageFor(r.id)),
         workspaceMismatch: needsWorkspaceRead ? (caps.hasWorkspaceReadTools ? 0 : 1) : 0,
         expectedCost: est?.expectedUsd ?? Infinity,
+        selectionFallback: Number(typeof resolvedCfg?.modelSource === 'object' && !!resolvedCfg.modelSource.requested),
         resolvedModel: candidateModel,
         resolvedEffort: candidateEffort,
         spendDown,
@@ -2306,7 +3432,7 @@ export class Store {
 
   private pickRouteByPolicy(actor: Actor, input: Json, mode: string, intent: string | null, eff: string | null,
     observe: (candidates: readonly OutcomeCandidate[]) => void,
-    selection?: ReturnType<typeof inferSelection>, opts?: { excludeRoute?: string }): {
+    selection?: ReturnType<typeof inferSelection>, opts?: RouteCandidateOptions): {
     route: string; considered: string[]; allowance?: Record<string, string>; allowanceDecided?: true;
     withoutAllowance?: string; workspaceReadPreferred?: true; costTiebreak?: true; spendDown?: true;
   } {
@@ -2326,15 +3452,20 @@ export class Store {
     // Allowance only reorders routes of the same billing band (spend-down puts a paid route in the subscription
     // band) after load, workspace read match, and priority.
     const aheadBase = (a: typeof eligible[number], b: typeof eligible[number]) =>
-      a.lowQuota - b.lowQuota || band(a) - band(b) || otherFamily(a) - otherFamily(b) || idle(a) - idle(b) || b.priority - a.priority;
+      a.lowQuota - b.lowQuota || band(a) - band(b) || otherFamily(a) - otherFamily(b) ||
+      a.selectionFallback - b.selectionFallback || idle(a) - idle(b) || b.priority - a.priority;
     const ahead = (a: typeof eligible[number], b: typeof eligible[number]) => aheadBase(a, b) || a.workspaceMismatch - b.workspaceMismatch;
     const restNoCost = (a: typeof eligible[number], b: typeof eligible[number]) => b.success - a.success || a.order - b.order;
     const rest = (a: typeof eligible[number], b: typeof eligible[number]) =>
       b.success - a.success || (a.billing === 'paid' && b.billing === 'paid' ? a.expectedCost - b.expectedCost : 0) || a.order - b.order;
-    const withoutWorkspace = [...eligible].sort((a, b) => aheadBase(a, b) || allowanceOrder(a, b) || rest(a, b))[0];
-    const withoutAllowance = [...eligible].sort((a, b) => ahead(a, b) || rest(a, b))[0];
-    const withoutCost = [...eligible].sort((a, b) => ahead(a, b) || allowanceOrder(a, b) || restNoCost(a, b))[0];
-    eligible.sort((a, b) => ahead(a, b) || allowanceOrder(a, b) || rest(a, b));
+    const preferOpenAI = !needsWorkspaceRead && input.model == null && input.effort == null
+      && this.prepaidGrantAvailable(PREPAID_ROUTE_PREFERENCE.primary);
+    const applyRoutePreferences = (ranked: typeof eligible) =>
+      preferAntigravity(preferOpenAI ? preferOpenAIApi(ranked, candidate => candidate.id) : ranked);
+    const withoutWorkspace = applyRoutePreferences([...eligible].sort((a, b) => aheadBase(a, b) || allowanceOrder(a, b) || rest(a, b)))[0];
+    const withoutAllowance = applyRoutePreferences([...eligible].sort((a, b) => ahead(a, b) || rest(a, b)))[0];
+    const withoutCost = applyRoutePreferences([...eligible].sort((a, b) => ahead(a, b) || allowanceOrder(a, b) || restNoCost(a, b)))[0];
+    applyRoutePreferences(eligible.sort((a, b) => ahead(a, b) || allowanceOrder(a, b) || rest(a, b)));
     const labels = Object.fromEntries(eligible.filter(r => r.allowance.cls !== 'neutral').map(r => [r.id, allowanceLabel(r.allowance)]));
     return {
       route: eligible[0].id,
@@ -2346,6 +3477,12 @@ export class Store {
       ...(withoutCost.id !== eligible[0].id ? { costTiebreak: true as const } : {}),
       ...(eligible[0].spendDown ? { spendDown: true as const } : {}),
     };
+  }
+
+  private prepaidGrantAvailable(routeId: string): boolean {
+    return this.usageFor(routeId).some(w => (w.pool === 'prepaid' && w.window === 'grant'
+      || w.pool === 'provider billing' && w.window === 'availability') && !w.stale
+      && !w.closed && (w.remaining_percent ?? 0) > 0);
   }
 
   /**
@@ -2363,8 +3500,11 @@ export class Store {
 
   /** Read-only dry-run of selection, routing, model/effort resolution, cost comparison, and API budget check. */
   planRoute(actor: Actor, input: Json): Json {
-    const callerIntent = input.intent ?? null, callerEff = input.eff ?? null;
-    const mode = input.mode ?? (callerIntent === 'edit' ? 'edit' : 'advice');
+    return this.calculateRoutePlan(actor, input).plan;
+  }
+
+  private calculateRoutePlan(actor: Actor, input: Json, options: { newAdvice?: boolean; preflight?: boolean } = {}): { plan: Json; blocker?: RoutePlanBlocker } {
+    const { callerIntent, callerEff, mode } = jobRoutingInputs(input);
     const selection = inferSelection({
       intent: callerIntent, eff: callerEff, mode, trigger: undefined,
       prompt: typeof input.prompt === 'string' ? input.prompt : '',
@@ -2376,22 +3516,41 @@ export class Store {
     const profileIntent = shared && selection.intent === 'edit' ? 'code' : selection.intent;
     const profileSelection = shared ? { ...selection, intent: profileIntent } : selection;
     const requestedRoute = input.route ?? DEFAULT_ROUTE;
-    const info = this.evaluateRouteCandidates(actor, input, workerMode, requiresProfile ? profileIntent : null, requiresProfile ? selection.eff : null, profileSelection);
+    if (options.preflight && selection.intent === 'edit' && mode !== 'edit') fail('INVALID_INPUT', 400, 'intent edit is an edit job; omit mode or set mode edit');
+    const explicitRoute = requestedRoute === 'auto' ? undefined : adapter(requestedRoute) ?? allAdapters().find(a => a.capabilities.short === requestedRoute);
+    // A named paid route with the required spend fields can be previewed without the auto-routing cost selector.
+    const routingInput = options.preflight && input.cost == null && explicitRoute?.capabilities.billing === 'paid'
+      ? { ...input, cost: 'paid' } : input;
+    const routeOptions = { newAdvice: options.newAdvice };
+    const info = this.evaluateRouteCandidates(actor, routingInput, workerMode, requiresProfile ? profileIntent : null, requiresProfile ? selection.eff : null, profileSelection, routeOptions);
     let pickedRoute: string | null = null;
     let pickError: string | null = null;
+    let blocker: RoutePlanBlocker | undefined;
     let autoMeta: Json | null = null;
     if (requestedRoute === 'auto') {
       try {
-        const p = this.pickRoute(actor, input, workerMode, requiresProfile ? profileIntent : null, requiresProfile ? selection.eff : null, profileSelection);
+        const p = this.pickRoute(actor, input, workerMode, requiresProfile ? profileIntent : null, requiresProfile ? selection.eff : null, profileSelection, routeOptions);
         pickedRoute = p.route;
         autoMeta = p;
-      } catch (e) { pickError = String((e as Error)?.message ?? e); }
+      } catch (e) {
+        if (!(e instanceof CommonsError)) throw e;
+        pickError = e.message;
+        blocker = { code: e.code, message: e.message };
+      }
     } else {
-      const target = adapter(requestedRoute) ?? allAdapters().find(a => a.capabilities.short === requestedRoute);
-      if (!target) pickError = `unknown route ${requestedRoute}`;
+      const target = explicitRoute;
+      if (!target) {
+        pickError = `unknown route ${requestedRoute}`;
+        blocker = { code: 'ROUTE_UNAVAILABLE', message: pickError };
+      }
       else {
+        if (options.preflight && (options.newAdvice || (input.project_id && this.oneOffWorkspace(this.project(input.project_id)))))
+          checkOneOffRoute(target.capabilities);
         const refusal = this.workerPolicy(target.capabilities.id, optText(input.tools, 'tools', 64), mode, shared);
-        if (refusal) pickError = `${refusal}: ${workerPolicyMessage(refusal)}`;
+        if (refusal) {
+          pickError = `${refusal}: ${workerPolicyMessage(refusal)}`;
+          blocker = { code: refusal, message: workerPolicyMessage(refusal) };
+        }
         else pickedRoute = target.capabilities.id;
       }
     }
@@ -2399,25 +3558,68 @@ export class Store {
     let budgetError: string | null = null;
     let costComparison: ReturnType<typeof compareCostEfficiency> = [];
     if (pickedRoute) {
+      const platform = adapter(pickedRoute)!;
       const prof = this.db.prepare('SELECT * FROM platform_profiles WHERE adapter_id=? AND intent=? AND eff=? AND enabled=1')
         .get(pickedRoute, profileIntent, selection.eff) as Json | undefined;
-      const cfg = this.resolveJobConfig(input, pickedRoute, prof, profileIntent, selection.eff);
-      const effUsed = adapter(pickedRoute)?.effectiveEffort?.(String(cfg.effective.task ?? selection.intent), cfg.effort ?? selection.eff, this.home) ?? cfg.effort;
+      const allowFallback = mode === 'advice' && input.repair !== 'off';
+      const validationInput = options.preflight && autoMeta?.spendDown ? { ...input,
+        max_cost_usd: spendDownCeiling(input.max_cost_usd).toFixed(2), purpose: 'Prepaid grant spend-down preview', deliverable: 'Agent Commons job result',
+      } : input;
+      const cfg = this.resolveJobConfig(validationInput, pickedRoute, prof, profileIntent, selection.eff, allowFallback);
+      const effUsed = allowFallback && !cfg.model && !cfg.effective.model_family && !cfg.effective.family && cfg.effort
+        ? adapter(pickedRoute)?.effectiveEffort?.(String(cfg.effective.task ?? profileIntent), cfg.effort, this.home) ?? cfg.effort
+        : cfg.effort;
+      const expandedOutput = this.reviewOutputTokens(pickedRoute, selection.intent, cfg.model, cfg.effort, info.promptChars, cfg.effective,
+        autoMeta?.spendDown ? spendDownCeiling(input.max_cost_usd) : undefined);
+      const effective = platform.capabilities.billing === 'paid'
+        ? { ...cfg.effective, max_output_tokens: cfg.effective.max_output_tokens ?? expandedOutput ?? 8192 } : cfg.effective;
       const est = adapter(pickedRoute)?.estimatedCost?.(cfg.model, effUsed ?? null, info.promptChars, {
-        ...input, home: this.home, geminiHelper: this.validationOptions?.geminiHelper,
+        ...effective, home: this.home, geminiHelper: this.validationOptions?.geminiHelper,
         ...(this.validationOptions?.openaiHelper ? { openaiHelper: this.validationOptions.openaiHelper } : {}), ...(info.toolset ? { toolset: info.toolset } : {}),
       }) ?? null;
-      resolved = { route: pickedRoute, model: cfg.model, effort: effUsed ?? null, estimated_cost: est, error: cfg.error ?? null };
-      if (adapter(pickedRoute)?.checkBudget && input.max_cost_usd !== undefined) {
+      const reasoningModeError = input.reasoning_mode === undefined ? undefined
+        : pickedRoute !== PREPAID_ROUTE_PREFERENCE.primary ? 'reasoning_mode requires the OpenAI API route'
+        : input.reasoning_mode === 'pro' && (workerMode !== 'advice' || info.toolset) ? 'Pro needs a single-request advisory job without tools'
+        : openAIReasoningModeError(cfg.model, input.reasoning_mode, this.home, this.validationOptions?.openaiHelper);
+      if (cfg.error) blocker = { code: cfg.errorCode ?? 'MODEL_EFFORT_UNAVAILABLE', message: cfg.error, effortCandidate: cfg.effortCandidate };
+      else if (reasoningModeError) blocker = { code: 'REASONING_MODE_UNAVAILABLE', message: reasoningModeError };
+      resolved = { route: pickedRoute, model: cfg.model, effort: effUsed ?? null, estimated_cost: est,
+        ...(platform.capabilities.billing === 'paid' ? { max_output_tokens: effective.max_output_tokens } : {}),
+        error: cfg.errorCode ? `${cfg.errorCode}: ${cfg.error}` : cfg.error ?? reasoningModeError ?? null,
+        ...(pickedRoute === PREPAID_ROUTE_PREFERENCE.primary ? { reasoning_mode: input.reasoning_mode ?? 'standard',
+          reasoning_mode_source: input.reasoning_mode === undefined ? 'default' : 'explicit',
+          ...(input.reasoning_mode === 'pro' ? { expected_cost_basis: 'standard_effort_estimate; Pro may use more tokens' } : {}) } : {}),
+        ...(typeof cfg.modelSource === 'object' && cfg.modelSource.requested ? { selection_fallback: cfg.modelSource } : {}) };
+      if (platform.checkBudget && validationInput.max_cost_usd !== undefined) {
         try {
-          adapter(pickedRoute)!.checkBudget!({
+          platform.checkBudget({
             model: cfg.model, effort: effUsed ?? null, promptChars: info.promptChars,
-            options: { ...(info.toolset ? { toolset: info.toolset } : {}), ...(cfg.effective ?? {}) },
-            input: { ...input, geminiHelper: this.validationOptions?.geminiHelper,
+            options: { ...effective, ...(info.toolset ? { toolset: info.toolset } : {}) },
+            input: { ...validationInput, geminiHelper: this.validationOptions?.geminiHelper,
               ...(this.validationOptions?.openaiHelper ? { openaiHelper: this.validationOptions.openaiHelper } : {}) },
             home: this.home,
           });
-        } catch (e) { budgetError = String((e as Error)?.message ?? e); }
+        } catch (e) {
+          if (!(e instanceof CommonsError)) throw e;
+          budgetError = e.message;
+          blocker ??= { code: e.code, message: e.message };
+        }
+      }
+      if (!blocker && !info.eligible.some(entry => entry.id === pickedRoute)) {
+        const { short } = platform.capabilities;
+        const reason = info.skipped.find(item => item.startsWith(`${short}:`))?.slice(short.length + 1);
+        const codes: Record<string, string> = { quota: 'QUOTA_EXHAUSTED', no_profile: 'PROFILE_UNAVAILABLE',
+          superseded: 'MODEL_SUPERSEDED', model_unavailable: 'MODEL_UNAVAILABLE', model_effort_unavailable: 'MODEL_EFFORT_UNAVAILABLE',
+          prompt_size: 'PROMPT_TOO_LARGE', ctx_diff: 'CTX_NOT_ALLOWED' };
+        blocker = { code: (reason && codes[reason]) || 'NO_ELIGIBLE_ROUTE', message: `${pickedRoute} is ineligible${reason ? `: ${reason}` : ''}` };
+      }
+      if (options.preflight && !blocker) {
+        const minutes = input.timeout_minutes ?? platform.capabilities.defaultTimeoutMinutes;
+        try { platform.validate(effective, { mode: workerMode, minutes, model: cfg.model, effort: cfg.effort, options: this.validationOptions, home: this.home }); }
+        catch (error) {
+          if (!(error instanceof CommonsError)) throw error;
+          blocker = { code: error.code, message: error.message };
+        }
       }
       const modelsForRoute = this.routeModels(pickedRoute).filter(r => r.state !== 'retired' && !r.superseded_by && !r.hidden);
       const comparisonInput: Array<{ model: string; effort: string }> = [];
@@ -2429,7 +3631,7 @@ export class Store {
       }
       if (comparisonInput.length) costComparison = compareCostEfficiency(comparisonInput, info.promptChars).slice(0, 12);
     }
-    return {
+    const plan = {
       selection,
       requested_route: requestedRoute,
       picked_route: pickedRoute,
@@ -2452,6 +3654,7 @@ export class Store {
       skipped: info.skipped,
       cost_comparison: costComparison,
     };
+    return { plan, blocker };
   }
   /** Prober: a job's route, status and error. */
   jobState(id: string): Json | undefined { return this.db.prepare('SELECT route,status,error FROM jobs WHERE id=?').get(id) as Json | undefined; }
@@ -2643,14 +3846,15 @@ export class Store {
         }
       }
       const existing = this.db.prepare('SELECT model,source FROM route_models WHERE route=?').all(route) as Json[];
-      const complete = new Set(rows.completeSources
+      const complete = new Set(rows.warning ? [] : rows.completeSources
         ?? existing.map(row => row.source).filter(source => source === 'catalog' || source === 'registry'));
       const miss = this.db.prepare(`UPDATE route_models SET miss_count=miss_count+1,
         state=CASE WHEN miss_count+1>=2 AND operator_state=0 AND state<>'preferred' THEN 'retired' ELSE state END
         WHERE route=? AND model=?`);
       for (const row of existing) if (complete.has(row.source) && !seen.has(row.model)) miss.run(route, row.model);
-      this.db.prepare(`INSERT INTO model_discovery_state(route,last_attempt_at,error) VALUES(?,?,NULL)
-        ON CONFLICT(route) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,error=NULL`).run(route, at);
+      this.db.prepare(`INSERT INTO model_discovery_state(route,last_attempt_at,error) VALUES(?,?,?)
+        ON CONFLICT(route) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,error=excluded.error`)
+        .run(route, at, rows.warning?.slice(0, 1000) ?? null);
       this.db.exec('RELEASE model_discovery');
       return before !== '[]' && before !== JSON.stringify(current.all(route));
     } catch (error) {
@@ -2765,6 +3969,7 @@ export class Store {
         VALUES(?,?,?,'unavailable',?,'CLI selection not yet probed',?5,?5)
         ON CONFLICT(adapter_id) DO UPDATE SET bin_path=excluded.bin_path,
         bin_selected_path=NULL, bin_version=NULL, bin_source=NULL, probe_state=excluded.probe_state,
+        binary_sha256=NULL, cli_version=NULL, usage_last_error=NULL,
         reason=excluded.reason, updated_at=excluded.updated_at
         WHERE platform_state.bin_path IS NOT excluded.bin_path`)
         .run(capabilities.id, capabilities.family, capabilities.billing, pin, now());
@@ -2833,6 +4038,23 @@ export class Store {
       AND NOT EXISTS (SELECT 1 FROM jobs WHERE route=? AND status IN ('running','queued'))`)
       .run(started, version, started, route, Number(manual), epoch, cutoff(6), cutoff(24), route);
     return changed.changes ? started : null;
+  }
+
+  /** An operator confirmed the updater stopped. Require a new probe before jobs can run. */
+  recoverCliUpdate(route: string, started: string): void {
+    this.transaction(() => {
+      const at = now(), result = 'failed: interrupted; operator confirmed updater stopped';
+      const updated = this.db.prepare(`UPDATE platform_state SET last_update_at=?, last_update_result=?,
+        probe_state='blocked', reason='Interrupted CLI update: a fresh probe is required', updated_at=?
+        WHERE adapter_id=? AND last_update_at=? AND last_update_result='running'
+        AND (sdk_last_update_result IS NULL OR sdk_last_update_result NOT IN ('running','recovery_failed'))
+        RETURNING last_update_version`).get(at, result, at, route, started);
+      if (!updated) return fail('CLI_UPDATE_LEASE_CHANGED', 409, 'No matching interrupted CLI update; inspect status before retrying');
+      const target = String(updated.last_update_version ?? 'unknown');
+      const logPath = path.join(this.home, 'logs', `cli-update-${route}-${started.replace(/[:.]/g, '-')}.log`);
+      this.db.prepare(`INSERT INTO cli_update_events(route,started_at,finished_at,target_version,version,result,log_path)
+        VALUES(?,?,?,?,?,?,?)`).run(route, started, at, target, target, result, logPath);
+    });
   }
 
   /** Publish the post-update probe and event before releasing the reservation to the runner. */
@@ -2993,26 +4215,105 @@ export class Store {
     appendOutcome(this.db, job.id, kind, detail, actor.id);
   }
 
-  /** Several mutations in one call. Store.call() runs it in one transaction: any failing node rolls back all of them. */
-  op_air_tx(actor: Actor, input: Json): Json {
-    const operationId = text(input.operation_id, 'operation_id', 256);
-    let packet: ReturnType<typeof parsePacket>;
-    try { packet = parsePacket(text(input.packet, 'packet', MAX_TEXT)); }
+  private readAirPacket(packet: unknown, limit = MAX_TEXT): ReturnType<typeof parsePacket> {
+    try { return parsePacket(text(packet, 'packet', limit)); }
     catch (error) {
       if (error instanceof AirParseError) fail(error.code, 400, `line=${error.line}${error.node !== null ? ` node=${error.node}` : ''}: ${error.message}`);
       throw error;
     }
+  }
+
+  private airProject(inputProject: unknown, headerProject?: string): string {
     const located = (line: number, work: () => string | null) => {
       try { return work(); } catch (error) {
         if (error instanceof CommonsError) throw new CommonsError(error.code, `line=${line}: ${error.message}`, error.status);
         throw error;
       }
     };
-    if (packet.op !== undefined && packet.op !== operationId) fail('OPERATION_ID_MISMATCH', 400, 'line=1: op= in the header differs from operation_id');
-    const fromInput = located(1, () => input.project_id === undefined || input.project_id === null ? null : this.project(input.project_id).id);
-    const fromHeader = located(1, () => packet.project === undefined ? null : this.project(packet.project).id);
+    const resolveProject = (ref: unknown) => ref == null ? null : ref === 'new-advice' ? ref : this.project(ref).id;
+    const fromInput = located(1, () => resolveProject(inputProject));
+    const fromHeader = located(1, () => resolveProject(headerProject));
     if (fromInput && fromHeader && fromInput !== fromHeader) fail('PROJECT_MISMATCH', 400, 'line=1: p= names a different project than project_id');
-    const projectId = fromInput ?? fromHeader ?? fail('PROJECT_REQUIRED', 400, 'line=1: give project_id or p= in the header');
+    return fromInput ?? fromHeader ?? fail('PROJECT_REQUIRED', 400, 'line=1: give project_id or p= in the header');
+  }
+
+  /** A routing preview is a read, so it never enters the mutation/idempotency path. */
+  op_air_plan(actor: Actor, input: Json): Json {
+    const packet = this.readAirPacket(input.packet, 65536);
+    const [node] = packet.nodes;
+    if (packet.nodes.length !== 1 || node.op !== 'job')
+      return fail('INVALID_INPUT', 400, 'air_plan takes exactly one job node.');
+    const projectId = this.airProject(input.project_id, packet.project);
+    const newAdvice = projectId === 'new-advice';
+    let job: Json = decodeAirJob(node);
+    const requestedRoute = job.route ?? DEFAULT_ROUTE;
+    const reply = (plan?: Json, blocker?: RoutePlanBlocker, suggestion?: string): Json => ({
+      air: `@air1 plan status=${blocker ? 'blocked' : 'eligible'}${kv('requested_route', requestedRoute)}`
+        + kv('route', plan?.picked_route) + kv('model', plan?.resolved?.model) + kv('effort', plan?.resolved?.effort)
+        + kv('max_tok', plan?.resolved?.max_output_tokens)
+        + kv('code', blocker?.code) + kv('msg', blocker?.message) + kv('suggest_effort', suggestion),
+    });
+    try {
+      const { mode, callerIntent } = jobRoutingInputs(job);
+      if (!['advice', 'edit'].includes(mode) || (callerIntent === 'edit' && mode !== 'edit')) fail('INVALID_INPUT', 400, 'Invalid job mode for the intended work.');
+      const checkName = optText(job.check, 'check', 64);
+      const patchEdit = checkName !== null;
+      const refs = list(job.context_refs, 'context_refs');
+      if (refs.length > 20) fail('INVALID_INPUT', 400, 'context_refs takes at most 20 refs');
+      if (job.timeout_minutes != null && (!Number.isInteger(job.timeout_minutes) || job.timeout_minutes < 1 || job.timeout_minutes > 240))
+        fail('INVALID_INPUT', 400, 'timeout_minutes must be 1-240');
+      const oneOffRoot = newAdvice ? undefined : this.oneOffWorkspace(this.project(projectId));
+      if (newAdvice || oneOffRoot) job = oneOffJobInput(job, mode, patchEdit);
+      jobProtocol(job, mode, patchEdit);
+      text(job.prompt, 'prompt', 200000);
+      if (newAdvice) {
+        if (job.task_id != null || refs.length) fail('CTX_NOT_ALLOWED', 400, 'A new one-off preview takes inline evidence only.');
+        if (list(job.edit_paths, 'edit_paths').length) fail('INVALID_INPUT', 400, 'edit_paths require mode=edit');
+      } else {
+        const { cwd: requestedCwd, editBase } = this.jobEditScope(projectId, job, mode);
+        job.project_id = projectId;
+        if (oneOffRoot) this.checkOneOffContext(refs);
+        const root = oneOffRoot ?? this.approvedProjectRoot(projectId);
+        const cwd = requestedCwd ? resolveContextRoot(root, requestedCwd, [this.home]) : root;
+        // Patch-edit file refs are read at dispatch, so the route estimate skips them. Still validate their bounds here.
+        if (checkName) {
+          this.patchEditConfig(projectId, root, cwd, checkName, job.max_turns ?? 2, editBase);
+          buildContext(refs.filter(ref => /^(file|grep):/.test(ref)), { root: cwd, deny: [this.home], artifact: () => undefined, task: () => undefined });
+        }
+      }
+      const options = { newAdvice, preflight: true };
+      const { plan, blocker } = this.calculateRoutePlan(actor, job, options);
+      let suggestion: string | undefined;
+      if (blocker?.effortCandidate && plan.picked_route) {
+        try {
+          const candidate = this.calculateRoutePlan(actor, { ...job, route: plan.picked_route, effort: blocker.effortCandidate }, options);
+          if (!candidate.blocker && candidate.plan.picked_route === plan.picked_route && candidate.plan.resolved?.effort === blocker.effortCandidate
+            && candidate.plan.resolved.model === plan.resolved?.model && !!candidate.plan.auto?.spendDown === !!plan.auto?.spendDown)
+            suggestion = blocker.effortCandidate;
+        } catch (error) {
+          if (!(error instanceof CommonsError)) throw error;
+        }
+      }
+      return reply(plan, blocker, suggestion);
+    } catch (error) {
+      if (!(error instanceof CommonsError)) throw error;
+      return reply(undefined, { code: error.code, message: error.message });
+    }
+  }
+
+  /** Several mutations in one call. Store.call() runs it in one transaction: any failing node rolls back all of them. */
+  op_air_tx(actor: Actor, input: Json): Json {
+    const operationId = text(input.operation_id, 'operation_id', 256);
+    const packet = this.readAirPacket(input.packet);
+    if (packet.op !== undefined && packet.op !== operationId) fail('OPERATION_ID_MISMATCH', 400, 'line=1: op= in the header differs from operation_id');
+    const selectedProject = this.airProject(input.project_id, packet.project);
+    const oneOff = selectedProject === 'new-advice';
+    const projectId = oneOff ? `one-off-${sha256(json([actor.id, operationId]))}` : selectedProject;
+    if (oneOff) {
+      const at = now();
+      this.db.prepare('INSERT INTO projects(id,name,created_at,updated_at) VALUES(?,?,?,?)').run(projectId, 'One-off review', at, at);
+      this.emit('project', 'project_create', projectId, actor.id);
+    }
     this.heartbeat(actor, projectId);
     const results = new Map<number, AirResult>(), handles: Record<string, string> = {};
     for (const node of packet.nodes) {
@@ -3038,7 +4339,8 @@ export class Store {
     const review = notes.flatMap(r => r.review ? [r.review] : []).join(',') || undefined, hint = notes.find(r => r.hint)?.hint;
     const wake = notes.flatMap(r => r.wake ? [r.wake] : []).join(',') || undefined;
     const warnings = notes.flatMap(result => (result.warnings ?? []).map(warning => `${result.handle}: ${warning}`));
-    const reply = { op: operationId, seq, handles, unseen, inbox: this.inbox(actor, projectId).length, ...(review ? { review } : {}),
+    const reply = { op: operationId, seq, handles, unseen, inbox: this.inbox(actor, projectId).length,
+      ...(oneOff ? { project: this.handleOf('p', projectId)! } : {}), ...(review ? { review } : {}),
       ...(hint ? { hint } : {}), ...(wake ? { wake } : {}), ...(warnings.length ? { warnings } : {}) };
     return { ...reply, air: txReply(reply) };
   }
@@ -3097,6 +4399,12 @@ export class Store {
       }
       case 'tnew': return run('task_create', { title: node.text, objective: str('obj'), acceptance: texts('acc'), next_action: str('next'),
         review_policy: str('rev_pol'), depends_on: dependencies() }, 'task');
+      case 'irep': {
+        if (projectId.startsWith('one-off-')) fail('ISSUE_PROJECT_REQUIRED', 400, 'Use a registered project.');
+        const jobId = entity('j', 'job'), taskId = t();
+        const id = reportManualIssue(this.db, projectId, actor.id, str('code'), str('key'), node.text, jobId, taskId);
+        return { kind: 'issue', id: String(id), handle: `i${id}` };
+      }
       case 'tclm': return run('task_claim', { task_id: t(), version: int('v') }, 'task');
       case 'tupd': return run('task_update', { task_id: t(), version: int('v'), status: str('st'), next_action: str('next'), title: str('title'),
         objective: str('obj'), acceptance: texts('acc'), review_policy: str('rev_pol'), depends_on: dependencies(),
@@ -3137,19 +4445,13 @@ export class Store {
         max_rounds: int('max_r') }, 'discussion');
       case 'rstep': {
         // Reply: g7@r2(j14,j15) and, after a ";", seats skipped this round with why (arch:cooldown).
-        const result = this.apply(actor, 'room_step', { project_id: projectId, discussion_id: entity('g', 'discussion'), to: texts('to'), context_refs: texts('ctx'), cwd: str('cwd'), prompt: node.text });
+        const result = this.apply(actor, 'room_step', { project_id: projectId, discussion_id: entity('g', 'discussion'), to: texts('to'), context_refs: texts('ctx'), cwd: str('cwd'), name: str('name'), effort: str('eff'), prompt: node.text });
         const handle = this.handleOf('g', result.discussion.id)!;
         const jobs = (result.jobs as string[]).map(id => this.handleOf('j', id)!).join(',');
-        return { kind: 'discussion', id: result.discussion.id, handle, reply: `${handle}@r${result.round}(${jobs}${result.skipped.length ? ';' + result.skipped.join(',') : ''})` };
+        return { kind: 'discussion', id: result.discussion.id, handle, reply: `${handle}@${result.workload ? 'w' : 'r'}${result.round}(${jobs}${result.skipped.length ? ';' + result.skipped.join(',') : ''})` };
       }
       case 'art': return run('artifact_submit', { name: str('name'), content: node.text, kind: str('kind') }, 'artifact');
-      case 'job': {
-        return run('job_submit', { prompt: node.text, task_id: t(), route: str('route'), mode: str('mode'), model: str('model'), effort: str('effort'),
-          timeout_minutes: int('timeout'), task: str('task'), effort_reason: str('reason'), max_cost_usd: str('max_usd'), max_output_tokens: int('max_tok'),
-          tier: str('tier'), purpose: str('purpose'), deliverable: str('deliv'), intent: str('intent'), eff: str('eff'),
-          protocol: literal('proto'), context_refs: texts('ctx'), cwd: str('cwd'), cost: str('cost'), shell: str('shell'), repair: str('repair'), tools: str('tools'),
-          max_turns: int('max_turns'), check: str('check'), edit_paths: texts('paths') }, 'job');
-      }
+      case 'job': return run('job_submit', decodeAirJob(node, t(), item => earlier(item).text ?? earlier(item).handle), 'job');
       case 'jcan': return run('job_cancel', { job_id: entity('j', 'job') }, 'job');
       case 'need': return fail('WORKER_ONLY', 400, 'need is for delegated workers');  // the parser refuses it first
     }
@@ -3239,7 +4541,7 @@ export class Store {
     const rows = (this.db.prepare('SELECT * FROM projects WHERE root IS NOT NULL').all() as Json[])
       .filter(row => want === norm(row.root) || want.startsWith(norm(row.root) + path.sep))
       .sort((a, b) => (a.archived - b.archived) || (b.root.length - a.root.length));
-    return rows[0] ?? fail('PROJECT_NOT_FOUND', 404, 'no project has a root containing that path');
+    return rows[0] ?? fail('PROJECT_NOT_FOUND', 404, 'no project has a root containing that path. For a requested one-off review, send air_tx with @air1 p=new-advice and a ropen or advice job node, then use the returned project handle. Supply evidence in the prompt or as an artifact.');
   }
 
   /**
@@ -3266,7 +4568,7 @@ export class Store {
           const query = recall[2].trim();
           if (!query) fail('INVALID_INPUT', 400, 'recall requires a query');
           const project = recall[1] ? this.project(recall[1])
-            : (this.db.prepare('SELECT * FROM projects ORDER BY updated_at DESC, id').all() as Json[])
+            : (this.db.prepare("SELECT * FROM projects WHERE id NOT GLOB 'one-off-*' ORDER BY updated_at DESC, id").all() as Json[])
               .find(row => !row.archived && !row.archived_at && row.status !== 'archived')
               ?? fail('PROJECT_NOT_FOUND', 404);
           const res = this.recallMemory(project.id, query, limit);
@@ -3281,7 +4583,7 @@ export class Store {
           const query = graph[2].trim();
           if (!query || query.length > 240) fail('INVALID_INPUT', 400, 'graph requires a 1-240 character query');
           const project = graph[1] ? this.project(graph[1])
-            : (this.db.prepare('SELECT * FROM projects ORDER BY updated_at DESC, id').all() as Json[])
+            : (this.db.prepare("SELECT * FROM projects WHERE id NOT GLOB 'one-off-*' ORDER BY updated_at DESC, id").all() as Json[])
               .find(row => !row.archived && !row.archived_at && row.status !== 'archived')
               ?? fail('PROJECT_NOT_FOUND', 404);
           if (!project.root) {
@@ -3351,6 +4653,7 @@ export class Store {
     if (kind === 'artifact') return { ...base, ...this.airRawArtifact(row) };
 
     const job = this.job(row.id), options = job.options ?? {};
+    if (sealedGroupResult(options)) return { ...base, status: row.status, content: '', complete: false, reason: 'Group reply is held until release.' };
     // Job-produced artifacts are recorded on the job/options, not discovered in private job folders.
     const artifactIds = new Set<string>();
     for (const source of [job, options]) {
@@ -3370,7 +4673,7 @@ export class Store {
     }));
 
     let result: { content: string; complete: boolean; reason?: string } = typeof row.result === 'string'
-      ? { content: row.result, complete: true }
+      ? { content: row.result, complete: !options.group_result_truncated, ...(options.group_result_truncated ? { reason: 'Group result exceeded its storage limit' } : {}) }
       : { content: '', complete: false, reason: 'Job result is unavailable' };
     if (typeof options.output_artifact === 'string') {
       const outputId = this.resolveId('a', options.output_artifact);
@@ -3382,12 +4685,14 @@ export class Store {
         const marker = typeof row.result === 'string'
           ? /^\n\.\.\.\[(\d+) characters omitted; full output: [^\n]+\]\.\.\.\n/.exec(row.result.slice(48 * 1024))
           : null;
-        const truncated = typeof options.output_bytes === 'number'
+        const truncated = options.group_result_truncated || (typeof options.output_bytes === 'number'
           ? Buffer.byteLength(result.content, 'utf8') !== options.output_bytes
-          : marker !== null && result.content.length !== row.result.length - marker[0].length + Number(marker[1]);
+          : marker !== null && result.content.length !== row.result.length - marker[0].length + Number(marker[1]));
         if (truncated) result = { ...result, complete: false, reason: 'Full job output exceeds the stored artifact content' };
       }
     }
+    if (result.complete && isOutputLimited(row.error))
+      result = { ...result, complete: false, reason: 'Provider output limit reached' };
     return { ...base, status: row.status, ...result, artifacts };
   }
   private decisionDetails(row: Json, limit: number): string {
@@ -3422,10 +4727,42 @@ export class Store {
         + kl('arts', (JSON.parse(r.artifacts) as string[]).map(id => this.handleOf('a', id) ?? id), limit))];
       case 'message': return [line('message', r, kl('ev', r.evidence, limit))];
       case 'discussion': return [line('discussion', r, kv('q', r.question, limit)),
+        ...(r.room_mode === 'whole' ? (this.db.prepare('SELECT * FROM group_workloads WHERE room_id=? ORDER BY number').all(r.id) as Json[]).map(w => {
+          const state = JSON.parse(w.state) as WorkloadState;
+          const jobs = [...state.seats.flatMap(s => [s.determination, s.discussion]), state.escalation].flatMap(id => id ? [this.job(id)] : []);
+          return `W ${this.handleOf('g', r.id)}@w${w.number} phase=${w.phase}`
+            + kv('name', w.name, limit) + kv('rev', w.revision) + kv('evidence', this.handleOf('a', w.evidence_id))
+            + kl('jobs', jobs.map(job => `${this.handleOf('j', job.id)}:${job.status}`), limit)
+            + kv('quorum', state.quorum) + kv('discussion_eff', state.discussionEffort)
+            + kv('awaiting_clarification', state.clarification && this.handleOf('m', state.clarification.message))
+            + kl('votes', state.votes?.map(v => v.seat + ':' + (v.proposal ?? (v.missing ? 'missing' : v.job ? 'no-support' : 'no-vote'))) ?? [], limit)
+            + kv('consultation', state.recommendation?.job) + kv('recommendation', state.recommendation?.text, limit)
+            + kv('out', w.outcome, limit) + kl('notes', state.notes, limit);
+        }) : []),
         ...(this.db.prepare('SELECT * FROM messages WHERE discussion_id=? ORDER BY seq').all(r.id) as Json[]).map(msg => line('message', msg, kl('ev', msg.evidence, limit)))];
-      case 'job': return [line('job', r, kv('model', r.model) + kv('effort', r.effort) + kv('br', r.branch) + kv('wd', r.workdir, limit)
-        + kl('files', r.changed_files ?? '[]', limit) + kv('cost', r.cost_usd) + kv('turns', r.turns) + ` pchars=${String(r.prompt ?? '').length}`
-        + this.jobOutputs(r.options) + kv('res', r.result, limit))];
+      case 'job': {
+        const job = presentJob(this.job(r.id));
+        const fallback = [job.options?.selection_fallback, job.options?.dispatch_selection_fallback, job.options?.recovery_selection_fallback].flatMap(entry =>
+          entry ? [`${entry.requested.model ?? 'default'}/${entry.requested.effort ?? 'default'} -> ${entry.used.model ?? 'default'}/${entry.used.effort ?? 'default'}: ${entry.reason}`] : []);
+        const evidence = job.options?.model_evidence;
+        const provenance = job.options?.cli?.transport === 'acp'
+          ? kv('configured_model', evidence?.configured_model) + kv('configured_effort', evidence?.configured_effort)
+            + kv('served_model', job.reported_model ?? 'unverified') + kv('model_source', job.reported_model && evidence?.source)
+          : kv('reported_model', job.reported_model);
+        return [line('job', job, kv('model', job.model) + provenance + kv('effort', job.effort) + kv('br', job.branch) + kv('wd', job.workdir, limit)
+          + kl('files', job.changed_files ?? [], limit) + kv('cost', job.cost_usd) + kv('turns', job.turns) + ` pchars=${String(job.prompt ?? '').length}`
+          + (job.options?.workload ? kv('sent_chars', job.options.sent_prompt_chars ?? 'unavailable') + kv('runtime_ms', job.latency_ms ?? 'unavailable')
+            + kv('input_tokens', job.tokens_in ?? 'unavailable') + kv('cached_input', job.options.usage_detail?.cached_input ?? 'unavailable')
+            + kv('uncached_input', job.options.usage_detail?.uncached_input ?? 'unavailable') + kv('output_tokens', job.tokens_out ?? 'unavailable')
+            + kv('cache_write_input', job.options.usage_detail?.cache_write_input ?? 'unavailable')
+            + kv('output_excluding_reasoning', job.options.usage_detail?.output_excluding_reasoning ?? 'unavailable')
+            + kv('reasoning_tokens', job.options.usage_detail?.reasoning ?? 'unavailable') + kv('usage_samples', job.options.usage_detail?.samples ?? 'unavailable')
+            + kv('reported_effort', job.options.reported_effort ?? 'unavailable') : '')
+          + (job.options.reasoning_mode ? kv('reasoning_mode', job.options.reasoning_mode)
+            + kv('reasoning_mode_source', job.options.reasoning_mode_source)
+            + kv('reported_reasoning_mode', job.options.reported_reasoning_mode ?? 'unavailable') : '')
+          + kl('selection_fallback', fallback, limit) + this.jobOutputs(job.options) + kv('res', job.result, limit))];
+      }
       default: return this.artifactLines(r, start, end, limit, grep);
     }
   }
@@ -3490,11 +4827,28 @@ export class Store {
       .all(...routes) as Json[]).map(jobRow) as Json[];
   }
   runningJobs(): Json[] { return (this.db.prepare("SELECT * FROM jobs WHERE status='running' ORDER BY seq").all() as Json[]).map(jobRow) as Json[]; }
+  legacyRecoveryPids(): Json[] {
+    const rows = this.db.prepare(`SELECT * FROM jobs WHERE status='needs_review' AND pid IS NOT NULL
+      AND (error='SERVICE_STOPPED_DURING_JOB' OR error LIKE 'RESTORED_FROM_BACKUP:%')`).all() as Json[];
+    return rows.map(row => jobRow(row)!);
+  }
   unresolvedPatchChecks(): Json[] {
     return (this.db.prepare("SELECT * FROM jobs WHERE status='needs_review' AND json_extract(options, '$.patch_state.phase')='check'")
       .all() as Json[]).map(jobRow) as Json[];
   }
   projectRoot(projectId: string): string | null { return (this.project(projectId).root as string | null) ?? null; }
+  workerProjectRoot(job: Json): string {
+    const project = this.project(job.project_id);
+    const oneOff = this.oneOffWorkspace(project);
+    if (!oneOff) return this.approvedProjectRoot(project.id);
+    if (job.mode !== 'advice' || job.options?.cwd || job.options?.toolset || job.options?.patch_edit || job.options?.proto === 'patch')
+      fail('ONE_OFF_ADVICE_ONLY', 400, 'One-off reviews run advice jobs without a caller workspace or tool set.');
+    if (adapter(job.route)?.capabilities.billing === 'paid')
+      fail('ONE_OFF_PAID_ROUTE', 400, 'One-off reviews use local or subscription routes.');
+    if (adapter(job.route)?.capabilities.oneOffAdvice === false)
+      fail('ONE_OFF_ROUTE_UNCONFINED', 400, 'This route cannot confine native reads for a one-off review.');
+    return this.oneOffWorkspace(project, true)!;
+  }
   approvedProjectRoot(projectId: string): string {
     const project = this.project(projectId);
     if (!project.root) return fail('PROJECT_ROOT_REQUIRED', 400, 'Register a project with a root to run jobs.');
@@ -3522,11 +4876,12 @@ export class Store {
   }
   resolveProject(ref: string): Json { return this.project(ref); }
 
-  recordPatchTurnContext(job: Json, turn: number, context: string): void {
+  recordPatchTurnContext(job: Json, turn: number, context: string, coverage: ContextCoverage[] = []): void {
     const artifact = this.storeArtifact(job.project_id, SYSTEM_ACTOR.id, `${this.handleOf('j', job.id)}-patch-turn-${turn}.md`,
       'job_context', context, 'job_context');
-    const previous = this.job(job.id).options.patch_contexts ?? [];
-    this.mergeJobOptions(job.id, { patch_contexts: [...previous, artifact.id] });
+    const previous = this.job(job.id).options;
+    this.mergeJobOptions(job.id, { patch_contexts: [...(previous.patch_contexts ?? []), artifact.id],
+      patch_ctx_coverage: { ...previous.patch_ctx_coverage, [artifact.id]: storedContextCoverage(coverage, artifact.bytes) } });
   }
 }
 
@@ -3547,14 +4902,36 @@ function reviewPolicy(value: unknown): string {
   return value as string;
 }
 const JOB_SUMMARY = 'id,task_id,route,mode,status,model,error,cost_usd,created_by,created_at,started_at,finished_at,branch';
-const jobRow = (row: Json | undefined) => { const out = parseLists(row, ['changed_files', 'options']); if (out) out.cancel_requested = !!out.cancel_requested; return out; };
+const jobRow = (row: Json | undefined) => {
+  const out = parseLists(row, ['changed_files', 'options']);
+  if (out) {
+    out.cancel_requested = !!out.cancel_requested;
+    delete out.issue_signals;
+    delete out.issue_imported;
+  }
+  return out;
+};
 const PROMPT_PREVIEW = 500;
 /** A job as returned to callers: the prompt cut to a preview, with its full length. */
 const briefJob = (job: Json): Json => typeof job.prompt === 'string' && job.prompt.length > PROMPT_PREVIEW
   ? { ...job, prompt: job.prompt.slice(0, PROMPT_PREVIEW) + ' [...]', prompt_chars: job.prompt.length } : { ...job, prompt_chars: job.prompt?.length ?? 0 };
+function hasAntigravityReceipt(job: Json): boolean {
+  const evidence = job.options?.model_evidence;
+  return evidence?.source === ANTIGRAVITY_RECEIPT_SOURCE && typeof evidence.served_model === 'string'
+    && evidence.served_model === job.reported_model;
+}
+
+const presentJob = (job: Json): Json => {
+  if (job.options?.cli?.transport === 'acp' && !hasAntigravityReceipt(job)) {
+    job = { ...job, reported_model: null, options: { ...job.options, reported_effort: null } };
+  }
+  if (!sealedGroupResult(job.options)) return job;
+  const { air, ...options } = job.options;
+  return { ...job, options, result: null, consult_verdict: null };
+};
 
 /** A room seat: its name (the role, or the route's short name), route, effort tier and optional role. */
-interface Seat { seat: string; route: string; eff: string; role: string | null }
+type Seat = GroupSeat;
 /**
  * ropen's room fields: seats as "route[:eff[:role]]" (2-4, distinct names, subscription or local routes only), mode
  * parallel (every seat every round) or directed (later rounds wake only dissenting or mentioned seats), and a round
@@ -3563,17 +4940,20 @@ interface Seat { seat: string; route: string; eff: string; role: string | null }
 function roomSetup(input: Json): { mode: string; seats: Seat[]; maxRounds: number } {
   const specs = Array.isArray(input.seats) ? input.seats as unknown[] : [];
   if (specs.length < 2 || specs.length > 4) fail('ROOM_SEATS', 400, 'a room has 2 to 4 seats (route[:eff[:role]])');
+  const mode = input.room_mode ?? (input.max_rounds == null ? 'whole' : 'parallel');
   const seats = specs.map(spec => {
     const [routeName, eff = '', role = ''] = String(spec).split(':');
     const platform = allAdapters().find(a => a.capabilities.id === routeName || a.capabilities.short === routeName)
       ?? fail('ROUTE_UNAVAILABLE', 400, `no route ${routeName}; routes are ${allAdapters().map(a => a.capabilities.short).join(', ')}`);
-    if (platform.capabilities.billing === 'paid') fail('ROOM_SEAT_PAID', 400, `${routeName} is a paid route; room seats use subscription or local routes`);
+    if (platform.capabilities.billing === 'paid' && mode !== 'whole') fail('ROOM_SEAT_PAID', 400, `${routeName} is a paid route; use a whole-workload group`);
     if (eff && !(EFFORTS as readonly string[]).includes(eff)) fail('INVALID_INPUT', 400, `seat effort must be one of ${EFFORTS.join(', ')}`);
     return { seat: role || platform.capabilities.short, route: platform.capabilities.id, eff: eff || 'med', role: role || null };
   });
   if (new Set(seats.map(s => s.seat)).size !== seats.length) fail('ROOM_SEATS', 400, 'seat names must differ: give roles (route:eff:role)');
-  const mode = input.room_mode ?? 'parallel';
-  if (mode !== 'parallel' && mode !== 'directed') fail('INVALID_INPUT', 400, 'room mode must be parallel or directed');
+  if (!['whole', 'parallel', 'directed'].includes(mode)) fail('INVALID_INPUT', 400, 'room mode must be whole, parallel or directed');
+  if (mode === 'whole' && input.max_rounds != null) fail('INVALID_INPUT', 400, 'Whole-workload groups determine when to end discussion.');
+  if (mode === 'whole' && new Set(seats.map(s => s.route)).size !== seats.length)
+    fail('ROOM_SEATS', 400, 'Choose a different route for each ordinary seat.');
   const maxRounds = input.max_rounds ?? 3;
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 5) fail('INVALID_INPUT', 400, 'max_r must be 1-5');
   return { mode, seats, maxRounds };

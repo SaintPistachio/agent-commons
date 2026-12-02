@@ -278,7 +278,7 @@ class Service:
                 **safe_diagnostics,
                 **recorded_execution_context(metadata),
                 **reported_configuration({"model": metadata.get("reported_model"),
-                                          "reasoning": {"effort": metadata.get("selected_effort")}})}
+                                          "reasoning": {"effort": metadata.get("selected_effort"), "mode": metadata.get("reported_reasoning_mode")}})}
 
     def lookup_external_request(self, external_request_id):
         job = self.ledger.lookup_external_request(external_request_id)
@@ -292,8 +292,11 @@ class Service:
         self.ledger.set_enabled(True)
         return self.status()
 
-    def credits(self):
+    def credits(self, *, ac_job=False):
         from .credits import track_status
+        ac_billing = self.ledger.ac_billing() if ac_job else None
+        if ac_billing is not None:
+            return {"status": "observed", "ac_billing": ac_billing, "balance_is_estimate": True}
         observations = self.ledger.funding() or read_json(self.state_dir / "credit-observations.json")
         snapshot = self.state_dir / "account-costs.json"
         try:
@@ -469,12 +472,14 @@ class Service:
                 if local_deadline is not None and time.monotonic() >= local_deadline:
                     raise
 
-    def _failed(self, job_id, exc, *, stage):
+    def _failed(self, job_id, exc, *, stage, provider_cutoff=False):
         known_rejection = isinstance(exc, LocalDeadlineBeforeSubmission) or exc.code in {"credit_balance_exhausted", "insufficient_quota", "project_spend_limit_exceeded",
             "organization_spend_limit_exceeded", "organization_usage_limit_exceeded", "authentication_failed",
             "invalid_api_key", "invalid_request_error", "permission_denied", "invalid_payload",
-            "rate_limit_exceeded", "resource_unavailable", "not_found"}
-        if exc.code in {"credit_balance_exhausted", "insufficient_quota", "project_spend_limit_exceeded", "organization_spend_limit_exceeded", "organization_usage_limit_exceeded"}:
+            "rate_limit_exceeded", "resource_unavailable", "not_found", "ac_billing_paused"}
+        billing_refusal = not exc.uncertain and exc.code in {"credit_balance_exhausted", "insufficient_quota",
+            "project_spend_limit_exceeded", "organization_spend_limit_exceeded", "organization_usage_limit_exceeded"}
+        if billing_refusal and not provider_cutoff:
             self.ledger.set_enabled(False)
         uncertain = exc.uncertain or not known_rejection
         diagnostic = {"error_code": exc.code, "failure_stage": stage,
@@ -489,31 +494,39 @@ class Service:
             diagnostic["provider_request_id"] = exc.provider_request_id
         job = self.ledger.update_job(job_id, "uncertain" if uncertain else "failed", api_id=exc.api_id,
             actual_microusd=None if uncertain else 0,
-            metadata=diagnostic)
+            metadata=diagnostic, ac_billing_refusal=exc.code if billing_refusal and provider_cutoff else None)
         return {"status": job["status"], "job_id": job_id, "api_id": job["api_id"], "error_code": exc.code,
                 "failure_stage": stage, "failure_class": exc.failure_class,
                 "exception_type": exc.exception_type, "http_status": exc.http_status,
                 "transport_cause_type": exc.transport_cause_type,
+                **({"cost_usd": "0"} if provider_cutoff and not uncertain else {}),
+                **({"provider_billing_refusal": True} if provider_cutoff and billing_refusal else {}),
                 **recorded_execution_context(job.get("metadata") or {}),
                 "next_action": "Inspect the recorded remote outcome before any resubmission" if uncertain else str(exc)}
 
-    def invoke(self, request, *, local_deadline_utc=None):
+    def invoke(self, request, *, local_deadline_utc=None, ac_job=False):
         deadline = local_submission_deadline(local_deadline_utc)
         request, amount = self.prepare(request)
         if request["tier"] == "batch":
             raise PolicyError("batch_command_required", "Use batch-submit for asynchronous requests")
+        provider_cutoff = ac_job and self.ledger.ac_billing() is not None
+        if provider_cutoff and (request["purpose"]["kind"] != "coding_assistance" or "external_request_id" not in request):
+            raise PolicyError("ac_job_required", "AC provider cutoff requires a correlated coding-assistance job with an explicit ceiling")
         if "external_request_id" in request:
             existing = self.ledger.lookup_external_request(request["external_request_id"])
             if existing is not None:
                 self.ledger.require_external_request_match(existing, [request])
                 return self._external_request_result(existing)
         require_local_budget(deadline)
-        self._submission_preflight()
+        if provider_cutoff:
+            self.ledger.require_ac_billing()
+        else:
+            self._submission_preflight()
         require_local_budget(deadline)
         adapter = self._adapter(request)
         require_local_budget(deadline)
         if "external_request_id" in request:
-            job, reused = self.ledger.reserve_external_request(request, amount)
+            job, reused = self.ledger.reserve_external_request(request, amount, provider_cutoff=provider_cutoff)
             if reused:
                 return self._external_request_result(job)
         else:
@@ -525,6 +538,11 @@ class Service:
         last_error = None
         def call(selected):
             nonlocal last_error
+            if provider_cutoff:
+                try:
+                    self.ledger.require_ac_billing()
+                except PolicyError:
+                    raise AdapterError("ac_billing_paused", "AC billing paused before this submission") from None
             if deadline is None:
                 return adapter.call(selected)
             remaining = deadline - time.monotonic()
@@ -549,7 +567,7 @@ class Service:
                 result["standard_fallback_used"] = True
                 result["service_tier"] = result.get("service_tier") or "default"
         except AdapterError as exc:
-            return self._failed(job_id, exc, stage="sync_request")
+            return self._failed(job_id, exc, stage="sync_request", provider_cutoff=provider_cutoff)
         return self._complete(job_id, request, amount, result)
 
     def _complete(self, job_id, request, amount, result):
@@ -558,7 +576,7 @@ class Service:
         self.ledger.update_job(job_id, "running", api_id=result.get("api_id"), usage=usage, artifact=artifact,
             metadata={"result_status": result.get("status"), "actual_tier": result.get("service_tier"),
                       **reported_configuration({"model": result.get("reported_model"),
-                                                "reasoning": {"effort": result.get("selected_effort")}})})
+                                                "reasoning": {"effort": result.get("selected_effort"), "mode": result.get("reported_reasoning_mode")}})})
         # If usage is missing or unrecognized, hold the reservation for reconciliation.
         actual = None
         if usage:
@@ -579,7 +597,7 @@ class Service:
         self.ledger.update_job(job_id, terminal, api_id=result.get("api_id"), usage=usage,
             actual_microusd=actual, artifact=artifact, metadata={"result_status": result.get("status"), "actual_tier": result.get("service_tier"),
                       **reported_configuration({"model": result.get("reported_model"),
-                                                "reasoning": {"effort": result.get("selected_effort")}})})
+                                                "reasoning": {"effort": result.get("selected_effort"), "mode": result.get("reported_reasoning_mode")}})})
         safe_result = _scrub(result)
         safe_result.pop("execution_context", None)  # Provider data cannot attest the helper destination.
         return {**safe_result, "job_id": job_id, "artifact": artifact,

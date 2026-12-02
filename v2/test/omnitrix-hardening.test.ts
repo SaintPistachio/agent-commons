@@ -129,7 +129,7 @@ test('4. workerPrompt wraps ctx_artifact and room transcripts in per-launch rand
   // Room transcript redaction and fencing
   const room = f.call('air_tx', {
     project_id: f.project.id, operation_id: randomUUID(),
-    packet: '@air1\n#0 ropen subj="test" seats=claude:med:arch,codex:med:critic "Check?"',
+    packet: '@air1\n#0 ropen subj="test" mode=parallel seats=claude:med:arch,codex:med:critic "Check?"',
   }).handles['0'];
   f.call('air_tx', {
     project_id: f.project.id, operation_id: randomUUID(),

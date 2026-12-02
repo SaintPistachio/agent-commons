@@ -210,8 +210,8 @@ test('acceptanceHistory falls back hierarchically across efforts with conservati
       project_id: 'p1', route: 'codex', intent: 'code', eff, prompt: 'Do work', operation_id: randomUUID(),
     }).job as Json;
     store.updateJob(job.id, { status: 'completed', finished_at: new Date().toISOString() });
-    db.prepare('UPDATE jobs SET resolved_model=?, resolved_eff=? WHERE id=?')
-      .run('gpt-6.1-terra', eff === 'high' ? 'high' : 'medium', job.id);
+    db.prepare('UPDATE jobs SET resolved_model=?, resolved_eff=?, reported_model=? WHERE id=?')
+      .run('gpt-6.1-terra', eff === 'high' ? 'high' : 'medium', 'gpt-6.1-terra', job.id);
     appendOutcome(db, job.id, kind, kind, actor.id);
   };
 
@@ -233,7 +233,7 @@ test('store.planRoute performs read-only dry-run across lookup, risk, and budget
 
   const lookup = store.planRoute(actor, { prompt: 'List the exported functions in selection.ts' }) as Json;
   assert.equal(lookup.selection.intent, 'fast');
-  assert.equal(lookup.selection.eff, 'low');
+  assert.equal(lookup.selection.eff, 'med');
   assert.ok(lookup.selection.reasons.includes('bounded_lookup'));
 
   const risky = store.planRoute(actor, {
@@ -241,7 +241,7 @@ test('store.planRoute performs read-only dry-run across lookup, risk, and budget
     context_refs: ['file:index.ts'],
   }) as Json;
   assert.equal(risky.selection.intent, 'deep');
-  assert.equal(risky.selection.eff, 'high');
+  assert.equal(risky.selection.eff, 'med');
 
   const tightApi = store.planRoute(actor, {
     route: 'openai-api', intent: 'deep', eff: 'high', max_cost_usd: '0.005', max_output_tokens: 8192,
@@ -276,21 +276,22 @@ test('j118 fixes: exact-model unentitlement, 24h expiry, preferred protection, m
     options: { max_output_tokens: 8192 }, input: { max_cost_usd: '0.001' }, home: store.home,
   }));
 
-  // 4. Claude fast/min no-op repair skips clamped fast/low and steps to code/max instead.
+  // 4. Claude fast/min no-op repair uses route failover when there is no verified stronger profile.
   const claudeOrig = store.call(actor, 'job_submit', {
     project_id: 'p1', route: 'claude', intent: 'fast', eff: 'min',
     protocol: 'air', prompt: 'Quick check.', operation_id: randomUUID(),
   }).job as Json;
   store.updateJob(claudeOrig.id, { status: 'running', workdir: repo });
   store.updateJob(claudeOrig.id, { status: 'completed', result: 'Missing block', finished_at: new Date().toISOString() });
-  const repair = db.prepare('SELECT req_intent, req_eff FROM jobs WHERE repair_of=?').get(claudeOrig.id) as Json;
-  assert.equal(repair.req_intent, 'code');
-  assert.equal(repair.req_eff, 'max');
+  const repair = db.prepare('SELECT route, req_intent, req_eff FROM jobs WHERE repair_of=?').get(claudeOrig.id) as Json;
+  assert.notEqual(repair.route, 'claude');
+  assert.equal(repair.req_intent, 'fast');
+  assert.equal(repair.req_eff, 'min');
 });
 
 test('route failover reaches prepaid spend-down only for a job that omitted cost', t => {
   const { store, actor, repo, db } = setupStore(t, ['antigravity', 'codex', 'openai-api']);
-  store.recordUsage('openai-api', [{ pool: 'prepaid', window: 'weekly', remaining_percent: 90,
+  store.recordUsage('openai-api', [{ pool: 'prepaid', window: 'grant', remaining_percent: 90,
     resets_at: new Date(Date.now() + 24 * 3600_000).toISOString() }], 'test');
   store.setCooldown('codex', '2100-01-01T00:00:00.000Z', 'exhausted');
   const fail = (extra: Json) => {

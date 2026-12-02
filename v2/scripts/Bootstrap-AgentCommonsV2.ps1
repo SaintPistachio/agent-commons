@@ -45,6 +45,7 @@ if (-not $PSCmdlet.ShouldProcess($DataRoot, 'Initialize or restore Agent Commons
 
 $cli = Join-Path $sourceRoot 'v2\src\cli.ts'
 $helper = Join-Path $sourceRoot 'tools\openai-capabilities'
+$geminiHelper = Join-Path $sourceRoot 'tools\gemini-capabilities'
 $venv = Join-Path $helper '.venv'
 $pythonInVenv = Join-Path $venv 'Scripts\python.exe'
 $baseUrl = "http://127.0.0.1:$Port"
@@ -92,7 +93,7 @@ try {
   if ($standardArchive -or ($BundlePath -and $RecoveryKeyFile)) {
     $archiveMode = if ($standardArchive) { 'standard' } else { 'encrypted' }
     $restoreArgs = @('--disable-warning=ExperimentalWarning', $cli, 'bundle-restore',
-      '--home', $DataRoot, '--source', $BundlePath, '--helper-root', $helper)
+      '--home', $DataRoot, '--source', $BundlePath, '--helper-root', $helper, '--gemini-helper-root', $geminiHelper)
     Invoke-AcCloudBundleCli $node $restoreArgs '' $RecoveryKeyFile $archiveMode
   } elseif ($BundlePath) {
     if (-not $PassphraseEnvVar) {
@@ -101,7 +102,7 @@ try {
     }
     try {
       Invoke-AcSecretCli $node @('--disable-warning=ExperimentalWarning', $cli, 'bundle-restore',
-        '--home', $DataRoot, '--source', $BundlePath, '--helper-root', $helper, '--passphrase-stdin') $secret
+        '--home', $DataRoot, '--source', $BundlePath, '--helper-root', $helper, '--gemini-helper-root', $geminiHelper, '--passphrase-stdin') $secret
     } finally {
       if ($secret) { [Array]::Clear($secret, 0, $secret.Length); $secret = $null }
       if ($entered) { $entered.Dispose(); $entered = $null }

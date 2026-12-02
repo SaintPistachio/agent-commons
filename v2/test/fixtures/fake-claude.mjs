@@ -25,6 +25,8 @@ process.stdin.on('end', () => {
   if (prompt.includes('LIMITHIT')) { process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Claude AI usage limit reached|' + (Math.floor(Date.now() / 1000) + 3600) })); process.exit(1); }
   if (prompt.includes('LIMIT5H')) { process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your 5-hour limit · resets 2:10pm (America/Chicago)" })); process.exit(1); }
   if (prompt.includes('LIMITSOON')) { process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your usage limit" })); process.exit(1); }
+  if (prompt.includes('AUTH_EXPIRED')) return reply('Failed to authenticate: this login reached its time limit and cannot be renewed.', { is_error: true });
+  if (prompt.includes('FAILED_SUCCESS_ENVELOPE')) return reply('A worker error occurred.', { is_error: true });
   if (prompt.includes('FAIL')) { process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom' })); process.exit(1); }
   if (prompt.includes('GARBAGE')) { process.stderr.write('fatal: not json'); process.exit(2); }
   if (prompt.includes('EDIT')) { fs.writeFileSync('from-job.txt', 'written by job\n'); return reply('edited'); }

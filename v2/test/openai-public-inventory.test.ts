@@ -14,9 +14,12 @@ const publicModels = [
 ];
 const docModels = ['gpt-6.2-sol', ...publicModels];
 const restricted = ['gpt-6-cyber', 'gpt-6-rosalind', 'gpt-6.2-astra-law'];
-const obsolete = ['gpt-realtime-2', 'gpt-image-2.5-sunburst', 'text-embedding-ada-002', 'gpt-4o-mini-tts'];
+const obsolete = ['gpt-realtime-2', 'gpt-image-2.5-sunburst', 'text-embedding-ada-002', 'gpt-4o-mini-tts', 'gpt-6.2-sol-2026-11-20'];
+const olderText = ['gpt-5.4-mini', 'gpt-5.5-pro'];
+const link = (model: string) => '- [Model](/api/docs/models/' + model + '.md): ' + (model.endsWith('ada-002') ? 'Older embedding model' : 'Model');
 const index = ['# All models', '## Flagship models', ...[...docModels, ...restricted, ...obsolete]
-  .map(model => '- [Model](/api/docs/models/' + model + '.md): ' + (model.endsWith('ada-002') ? 'Older embedding model' : 'Model'))].join('\n');
+  .filter(model => model !== 'omni-moderation-latest').map(link),
+  '## More models', ...[...olderText, 'omni-moderation-latest'].map(link)].join('\n');
 const deprecated = '## Upcoming deprecations\n| **Jan 6, 2027** | \x60gpt-4o-mini-tts\x60 | Deprecated | \x60gpt-realtime-2.1-mini\x60 | date |\n';
 const rt = 'Constrains effort on reasoning for reasoning-capable Realtime models such as\n    \x60gpt-realtime-2\x60.\n\n' +
   ['minimal', 'low', 'medium', 'high', 'xhigh'].map(level => '    - \x60"' + level + '"\x60\n').join('') +
@@ -46,9 +49,10 @@ function modelPage(model: string): string {
 }
 
 test('public inventory identifies the current modalities and their exact documented controls', () => {
-  const { ids, excluded } = publicModelIds(index, deprecated);
+  const { ids, excluded, speechReplacement } = publicModelIds(index, deprecated);
+  assert.equal(speechReplacement, 'gpt-realtime-2.1-mini');
   assert.deepEqual(ids.slice().sort(), docModels.slice().sort());
-  for (const model of [...restricted, ...obsolete]) assert.ok(excluded.includes(model), model);
+  for (const model of [...restricted, ...obsolete, ...olderText]) assert.ok(excluded.includes(model), model);
   const realtime = documentedModel('gpt-realtime-2.1-mini', modelPage('gpt-realtime-2.1-mini'), rt, quality);
   assert.deepEqual(realtime.efforts, ['minimal', 'low', 'medium', 'high', 'xhigh']);
   assert.deepEqual(realtime.quality, []);
@@ -94,9 +98,10 @@ test('public inventory distinguishes project visibility from job routing and ret
   write('complete', [...docModels, ...restricted, 'ft:gpt-6-luna:private-org:test']);
   await refreshPublicInventory(home, home, command, fetchDocs);
   for (const model of publicModels) assert.match(lineFor(model), /project listed/);
-  for (const model of [...restricted, ...obsolete]) assert.equal(lineFor(model), '');
+  for (const model of [...restricted, ...obsolete, ...olderText]) assert.equal(lineFor(model), '');
   assert.match(lineFor('gpt-6.2-sol'), /Responses job/);
   assert.match(lineFor('gpt-audio-1.5'), /inventory only/);
+  assert.match(lineFor('gpt-realtime-2.1-mini'), /replacement for legacy text-to-speech models/);
   assert.match(lineFor('text-embedding-3-small'), /central helper only/);
   assert.doesNotMatch(fs.readFileSync(path.join(home, 'openai-public-inventory.json'), 'utf8'), /private-org|org-test|proj-test/);
 

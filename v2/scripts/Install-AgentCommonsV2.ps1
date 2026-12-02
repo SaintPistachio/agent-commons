@@ -6,11 +6,11 @@ Installs the committed v2 source as a release and points <DataRoot>\current at i
 .DESCRIPTION
 Copies v2/ at the checkout's HEAD into <DataRoot>\app\<commit>, with a copy of node_modules,
 then swaps the `current` junction. Apps and the logon task use `current`, so an
-upgrade needs no configuration changes. If the service is running, it is restarted
-through the AgentCommonsV2 task unless -NoRestart is given. Data is never touched.
+upgrade needs no configuration changes. An existing database is backed up before
+the junction changes, even with -NoRestart. The task is restarted unless -NoRestart is given.
 Reproducibility (goal g2): the Node version must satisfy package.json engines; each release gets a release.json
 (commit, v2 tree hash, Node path and version, package-lock and node_modules lock hashes) that /health reports; and
-the `current` swap goes through `current.next`, so an interrupted swap is finished by the next run.
+the launcher can recover `current` from the retained previous junction after an interrupted swap.
 DataRoot defaults to the folder beside the main checkout named <checkout>-data
 Use a private data directory on a local fixed drive.
 #>
@@ -18,6 +18,8 @@ Use a private data directory on a local fixed drive.
 param(
   [string]$SourceRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
   [string]$DataRoot,
+  [switch]$StageOnly,
+  [ValidatePattern('^[a-f0-9]{40}(?:[a-f0-9]{24})?$')][string]$ExpectedCurrent,
   [switch]$NoRestart,
   [ValidateRange(1, 65535)][int]$Port = 4727,
   [string]$TaskName = 'AgentCommonsV2'
@@ -34,12 +36,8 @@ if (git -C $SourceRoot status --porcelain -- v2) { throw 'v2/ has uncommitted ch
 $app = Join-Path $home2 "app\$commit"
 $current = Join-Path $home2 'current'
 $next = Join-Path $home2 'current.next'
-
-# PKG4: a swap interrupted after removing `current` left `current.next`; finish it before anything else.
-if (-not (Test-Path $current) -and (Test-Path $next)) {
-  Rename-Item -LiteralPath $next -NewName 'current'
-  "recovered an interrupted swap: current -> $((Get-Item $current -Force).Target)"
-}
+$previous = Join-Path $home2 'current.previous'
+$evidenceScript = Join-Path $PSScriptRoot 'release-evidence.ts'
 
 # PKG3: the Node that runs the service must satisfy package.json engines (>=24.18.0 <25).
 $node = (Get-Command node.exe).Source
@@ -64,8 +62,7 @@ if (-not (Test-Path (Join-Path $app 'v2\src\cli.ts'))) {
         if ($LASTEXITCODE) { throw "npm ci failed ($LASTEXITCODE)" }
       } finally { Pop-Location }
     }
-    $staging = "$app.staging"
-    if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+    $staging = "$app.staging-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Force $staging | Out-Null
     $tar = "$staging.tar"
     git -C $SourceRoot archive --format=tar -o $tar HEAD v2
@@ -82,50 +79,122 @@ if (-not (Test-Path (Join-Path $app 'v2\src\cli.ts'))) {
     $sha = { param($file) if (Test-Path -LiteralPath $file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null } }
     $lockHash = & $sha (Join-Path $SourceRoot 'package-lock.json')
     $modulesHash = & $sha (Join-Path $staging 'node_modules\.package-lock.json')
+    $workerSupervisor = $null
+    if ($IsWindows) {
+      $stagedV2 = Join-Path $staging 'v2'
+      $output = Join-Path $stagedV2 'worker-supervisor'
+      $supervisor = & (Join-Path $stagedV2 'scripts/Build-WorkerSupervisor.ps1') -SourceRoot $stagedV2 -OutputDirectory $output
+      $workerSupervisor = [ordered]@{
+        executable_sha256 = & $sha $supervisor
+        assembly_sha256 = & $sha (Join-Path $output 'AgentCommons.WorkerSupervisor.dll')
+      }
+      if (!$workerSupervisor.executable_sha256 -or !$workerSupervisor.assembly_sha256) {
+        throw 'The staged worker supervisor is incomplete.'
+      }
+    }
     if (-not $modulesHash) { Write-Warning 'node_modules has no .package-lock.json; its dependency versions are unrecorded' }
+    $evidenceJson = & $node --disable-warning=ExperimentalWarning $evidenceScript $SourceRoot $commit $staging $home2
+    if ($LASTEXITCODE) { throw "Staged release evidence failed ($LASTEXITCODE)." }
+    $evidence = $evidenceJson | ConvertFrom-Json
     [ordered]@{
-      commit = $commit; v2_tree = (git -C $SourceRoot rev-parse 'HEAD:v2').Trim(); installed_at = (Get-Date).ToUniversalTime().ToString('o')
+      commit = $commit; v2_tree = $evidence.source.tree; installed_at = (Get-Date).ToUniversalTime().ToString('o')
       node = [ordered]@{ path = $node; version = $nodeVersion; engines = $engines }
       package_lock_sha256 = $lockHash; node_modules_lock_sha256 = $modulesHash
+      worker_supervisor = $workerSupervisor
+      source = $evidence.source
+      helpers = $evidence.helpers
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $staging 'release.json') -Encoding utf8NoBOM
     Rename-Item $staging (Split-Path $app -Leaf)
   }
 }
 
-if ($PSCmdlet.ShouldProcess($current, "Point at $commit")) {
-  # Build the new junction beside the old one, then swap: an interruption leaves `current.next`, which the next run
-  # (or a manual rename) finishes; `current` is missing only between the two quick steps below.
-  if (Test-Path $next) { [IO.Directory]::Delete($next) }
-  New-Item -ItemType Junction -Path $next -Target $app | Out-Null
-  if (Test-Path $current) {
-    $item = Get-Item $current -Force
-    if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { [IO.Directory]::Delete($next); throw "$current exists and is not a junction" }
-    [IO.Directory]::Delete($current)  # removes the junction only, never its target
+if (-not $WhatIfPreference) {
+  $manifest = Get-Content -LiteralPath (Join-Path $app 'release.json') -Raw | ConvertFrom-Json
+  $evidenceJson = & $node --disable-warning=ExperimentalWarning $evidenceScript $SourceRoot $commit $app $home2
+  if ($LASTEXITCODE) { throw "Release verification failed ($LASTEXITCODE)." }
+  $evidence = $evidenceJson | ConvertFrom-Json
+  if ($manifest.commit -cne $commit -or $manifest.v2_tree -cne $evidence.source.tree -or
+      $manifest.source.sha256 -cne $evidence.source.sha256 -or $manifest.source.file_count -ne $evidence.source.file_count) {
+    throw "Release manifest does not match the committed source for $commit."
   }
-  Rename-Item -LiteralPath $next -NewName 'current'
+  if (($manifest.helpers | ConvertTo-Json -Depth 4 -Compress) -cne ($evidence.helpers | ConvertTo-Json -Depth 4 -Compress)) {
+    throw "Maintained helper identities changed since $commit was staged."
+  }
+  if ($manifest.node_modules_lock_sha256) {
+    $lock = Get-FileHash -LiteralPath (Join-Path $app 'node_modules\.package-lock.json') -Algorithm SHA256
+    if ($lock.Hash.ToLowerInvariant() -cne $manifest.node_modules_lock_sha256) { throw 'Installed dependency lock verification failed.' }
+  }
+  if ($manifest.worker_supervisor) {
+    $workerRoot = Join-Path $app 'v2\worker-supervisor'
+    $exe = Get-FileHash -LiteralPath (Join-Path $workerRoot 'AgentCommons.WorkerSupervisor.exe') -Algorithm SHA256
+    $dll = Get-FileHash -LiteralPath (Join-Path $workerRoot 'AgentCommons.WorkerSupervisor.dll') -Algorithm SHA256
+    if ($exe.Hash.ToLowerInvariant() -cne $manifest.worker_supervisor.executable_sha256 -or
+        $dll.Hash.ToLowerInvariant() -cne $manifest.worker_supervisor.assembly_sha256) { throw 'Installed worker supervisor verification failed.' }
+  }
+}
+if ($StageOnly) { "Staged: $app"; return }
+
+if ($PSCmdlet.ShouldProcess($current, "Point at $commit")) {
+  $cli = Join-Path $app 'v2\src\cli.ts'
+  if (Test-Path -LiteralPath (Join-Path $home2 'commons.sqlite')) {
+    # The backup command opens SQLite read-only without applying this release's migrations.
+    & $node --disable-warning=ExperimentalWarning $cli backup --home $home2 --keep 10
+    if ($LASTEXITCODE) { throw "Backup failed ($LASTEXITCODE); release pointer was not changed." }
+  }
+  if ($ExpectedCurrent) {
+    $active = Get-Content -LiteralPath (Join-Path $current 'release.json') -Raw | ConvertFrom-Json
+    if ($active.commit -cne $ExpectedCurrent) { throw "Current release changed. Expected $ExpectedCurrent, got $($active.commit)." }
+  }
+  # The stable task can recover the previous release if the process stops between the two renames.
+  $pending = Get-Item -LiteralPath $next -Force -ErrorAction SilentlyContinue
+  if ($pending) {
+    if ($pending.LinkType -ne 'Junction') { throw "$next exists and is not a junction" }
+    [IO.Directory]::Delete($next)
+  }
+  $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+  if ($item -and $item.LinkType -ne 'Junction') { throw "$current exists and is not a junction" }
+  New-Item -ItemType Junction -Path $next -Target $app | Out-Null
+  if ($item) {
+    $prior = Get-Item -LiteralPath $previous -Force -ErrorAction SilentlyContinue
+    if ($prior) {
+      if ($prior.LinkType -ne 'Junction') { throw "$previous exists and is not a junction" }
+      [IO.Directory]::Delete($previous)
+    }
+    Rename-Item -LiteralPath $current -NewName 'current.previous'
+  }
+  try { Rename-Item -LiteralPath $next -NewName 'current' }
+  catch {
+    if ($item -and -not (Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue)) {
+      Rename-Item -LiteralPath $previous -NewName 'current'
+    }
+    throw
+  }
   "current -> $commit"
 }
 
+if ($NoRestart -or $WhatIfPreference) { return }
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($NoRestart -or -not $task) { if (-not $task) { "Task $TaskName is not registered; run Register-AgentCommonsV2.ps1." }; return }
+if (-not $task) { "Task $TaskName is not registered; run Register-AgentCommonsV2.ps1."; return }
 if ($PSCmdlet.ShouldProcess($TaskName, 'Restart service')) {
   $cli = Join-Path $app 'v2\src\cli.ts'
-  # 1. Back up the database before the new release can migrate it (SQLite's online backup; safe while running).
-  & $node --disable-warning=ExperimentalWarning $cli backup --home $home2 --keep 10
-  if ($LASTEXITCODE) { throw "Backup failed ($LASTEXITCODE); the service was not restarted." }
-  # 2. Ask the service to stop gracefully (it closes the database and records running jobs), then wait up to 5 s.
+  # Ask the service to stop gracefully (it closes the database and records running jobs), then wait up to 5 s.
   $runtime = Join-Path $home2 'runtime.json'
   $servicePid = if (Test-Path $runtime) { (Get-Content $runtime -Raw | ConvertFrom-Json).pid } else { $null }
   & $node --disable-warning=ExperimentalWarning $cli stop --home $home2
   if ($servicePid) { foreach ($i in 1..10) { if (-not (Get-Process -Id $servicePid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 } }
-  # 3. Only then end the task, and force-stop a service that did not exit (an older release has no graceful stop).
+  # Only then end the task, and force-stop a service that did not exit (an older release has no graceful stop).
   Stop-ScheduledTask -TaskName $TaskName
   if ($servicePid) { Get-Process -Id $servicePid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'node' | Stop-Process -Force }
   Start-Sleep 1
   & $node --disable-warning=ExperimentalWarning $cli rotate-log --home $home2
   Start-ScheduledTask -TaskName $TaskName
   foreach ($i in 1..20) {
-    try { $health = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2; "Restarted: $($health.status) ($commit)"; return } catch { Start-Sleep 1 }
+    try { $health = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2 } catch { $health = $null }
+    if ($health.service -ceq 'agent-commons-v2' -and $health.status -ceq 'ready' -and $health.release.commit -ceq $commit) {
+      "Restarted: ready ($commit)"
+      return
+    }
+    Start-Sleep 1
   }
-  Write-Warning "No health response after restart; check $home2\logs\service.log"
+  throw "Release $commit did not report ready after restart. The prior release is retained under current.previous."
 }

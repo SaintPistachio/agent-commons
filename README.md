@@ -40,6 +40,12 @@ The quickstart works without provider credentials for local MCP collaboration. C
 
 Shared patch edit jobs require a local Linux Docker engine reachable from Windows. Configure named checks for the project in `patch-checks.json` in the private data directory. Each check uses a locally available image pinned by digest and an operator-selected command. See the [v2 guide](v2/README.md) for the configuration format and job options.
 
+## Review workloads
+
+Completed group workloads show recorded token usage, cost, and any missing or provisional totals in the local viewer and saved HTML reports. The reports omit private job context.
+
+Eligible paid review and deep routes can use up to 32,768 output tokens within verified model limits and the admitted cost ceiling. If a response reaches its output limit, Agent Commons retains the available findings and marks them partial. Any eligible repair stays within the existing retry and spending limits.
+
 ## Verify the checkout
 
 ```powershell

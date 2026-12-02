@@ -23,7 +23,8 @@ export function checkWorkerBlock(answer: string): WorkerVerdict {
     const asked = [...packet.nodes].reverse().find(n => n.op === 'need');
     const need = asked ? { to: text(asked.fields.to) ?? 'auto', eff: text(asked.fields.eff),
       ctx: (asked.fields.ctx ?? []).flatMap(item => 'text' in item ? [item.text] : []), question: asked.text! } : undefined;
-    return { ok: true, nodes: packet.nodes.length, verdict: text(judged?.fields.verdict), p: judged?.fields.p ? Number(text(judged.fields.p)) : null,
+    const confidence = text(judged?.fields.p);
+    return { ok: true, nodes: packet.nodes.length, verdict: text(judged?.fields.verdict), p: confidence === null ? null : Number(confidence),
       summary: judged?.text ?? null, ...(need ? { need } : {}) };
   } catch (error) {
     if (error instanceof AirParseError) return { ok: false, code: error.code, line: error.line };

@@ -56,8 +56,8 @@ export interface Toolset {
 export const TOOLSET_ROUTES = ['codex', 'claude', 'openai-api'];
 /** Built-in tool sets that need no manifest server. AC runs them in-process. */
 export const BUILTIN_TOOLSETS: Record<string, Toolset> = {
-  project: { description: 'Read-only project files for API jobs: read_file, grep and list_dir inside the job folder, with the ctx= file rules.',
-    server: 'builtin', routes: ['openai-api'], advice_tools: ['read_file', 'grep', 'list_dir'], edit_tools: [], max_concurrent: 8, write_roots: [], slot_locks: [] },
+  project: { description: 'Read-only project files: read_file, grep and list_dir inside the job folder, with the ctx= file rules.',
+    server: 'builtin', routes: ['openai-api', 'antigravity', 'gemini-api'], advice_tools: ['read_file', 'grep', 'list_dir'], edit_tools: [], max_concurrent: 8, write_roots: [], slot_locks: [] },
 };
 export const isBuiltinToolset = (name: string) => Object.hasOwn(BUILTIN_TOOLSETS, name);
 /** An approved tool set by name: built-in first (manifest entries cannot shadow them), then the manifest. */
@@ -469,6 +469,7 @@ export function jobToolset(manifest: ToolManifest | null, name: string, route: s
   if (!set.routes.includes(route)) fail('TOOLSET_ROUTE', 400, `tool set ${name} runs only on ${set.routes.join(', ')}`);
   // API jobs run their tools inside Agent Commons. Code-running tool sets require operator approval.
   if (route === 'openai-api' && mode === 'edit') fail('TOOLSET_EDIT_NOT_APPROVED', 400, 'edit tool sets are not approved on openai-api');
+  if (mode === 'edit' && isBuiltinToolset(name)) fail('TOOLSET_EDIT_NOT_APPROVED', 400, 'project tools are available for advice jobs only');
   // Edit jobs get the edit list; advice jobs only the advice list, never the code-running tools.
   const tools = [...new Set(mode === 'edit' ? [...set.advice_tools, ...set.edit_tools] : set.advice_tools)];
   const writeRoots = mode === 'edit' ? [...new Set(set.write_roots)] : [];

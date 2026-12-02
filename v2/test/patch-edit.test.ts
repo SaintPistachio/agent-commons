@@ -15,6 +15,7 @@ import { patchWorktreeExecutables } from '../src/adapters/shared.ts';
 import { turnRequestId } from '../src/adapters/openai-api-tools.ts';
 import { renderProjectTasks } from '../src/viewer.ts';
 import { overlappingEditScope } from '../src/task-prerequisites.ts';
+import { adapter } from '../src/adapters/registry.ts';
 
 function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-patch-edit-'));
@@ -82,6 +83,9 @@ test('all four adapters revise a patch against refreshed context, with the main 
       assert.deepEqual(job.changed_files, ['README.md']);
       assert.match(f.store.artifactContent(job.options.diff_artifact)!, /\+verified answer/);
       assert.match(f.store.artifactContent(job.options.patch_contexts[1])!, /@ctx file:README\.md[^\n]*\n.*draft answer/);
+      assert.deepEqual(job.options.patch_ctx_coverage[job.options.patch_contexts[1]], [
+        { ref: 'file:README.md', lines: '1-1', state: 'included' },
+      ]);
       assert.equal(fs.readFileSync(path.join(job.workdir, 'README.md'), 'utf8'), 'verified answer\n');
     }
     assert.equal(fs.readFileSync(path.join(f.repo, 'README.md'), 'utf8'), 'uncommitted user work\n');
@@ -94,6 +98,41 @@ test('all four adapters revise a patch against refreshed context, with the main 
     assert.equal(paid.cost_usd, '0.020000250');
     assert.equal(paid.tokens_in, 42);
   } finally { runner.stop(); }
+});
+
+test('one checked edit and cross-family review survive replay and runner restart before the operator decision', async t => {
+  const f = fixture(t);
+  f.store.setActorTags('patch-fixture', 'anthropic', 'claude');
+  f.store.recordProbe(adapter('codex')!.capabilities, { state: 'verified' });
+  const task = f.call('air_tx', { project_id: f.project.id,
+    packet: '@air1\n#0 tnew rev_pol=cross "Verify resumable edit"\n#1 tclm t=#0 v=1' }).handles['0'].split('@')[0];
+  const operation_id = randomUUID();
+  const edit = f.submit('claude', { task_id: task, operation_id });
+  assert.equal(f.submit('claude', { task_id: task, operation_id }).id, edit.id);
+  const first = f.makeRunner(); first.start();
+  const checked = await f.untilDone(edit.id);
+  assert.equal(checked.status, 'completed', checked.error);
+  assert.equal(checked.options.patch_attempts.at(-1).check.exit_code, 0);
+  first.stop();
+  const moveOperation = randomUUID();
+  const request = { project_id: f.project.id, packet: `@air1\n#0 tupd t=${task} v=2 st=rev`, operation_id: moveOperation };
+  const moved = f.call('air_tx', request);
+  assert.equal(f.call('air_tx', request).handles['0'], moved.handles['0']);
+  const review = f.store.jobByRef(/review=(j\d+)/.exec(moved.air)![1]);
+  assert.equal(review.route, 'codex');
+  const second = f.makeRunner(); second.start();
+  const reviewed = await f.untilDone(review.id);
+  assert.equal(reviewed.consult_verdict, 'ok', reviewed.error);
+  second.stop();
+  const last = f.makeRunner(); last.start();
+  assert.equal(f.store.jobRecord(edit.id)?.status, 'completed');
+  assert.equal(f.store.jobRecord(review.id)?.consult_verdict, 'ok');
+  assert.match(f.call('air_get', { handles: task }).air, /st=rev/);
+  const reviewHandle = f.store.handleOf('j', review.id);
+  const integrated = f.call('air_tx', { project_id: f.project.id,
+    packet: `@air1\n#0 out j=${reviewHandle} v=accepted "Operator reviewed the saved evidence"\n#1 tupd t=${task} v=3 st=done` });
+  assert.match(integrated.air, /ok/);
+  assert.equal((f.store.db.prepare('SELECT count(*) n FROM jobs').get() as { n: number }).n, 2);
 });
 
 test('Git prerequisites require an integrated commit and pin both native and patch edit worktrees', async t => {
@@ -211,6 +250,12 @@ test('a paid provider outcome with unknown spend never starts another turn or ap
     assert.equal(done.turns, 1);
     assert.equal(f.checkCalls.length, 0);
     assert.equal(fs.readFileSync(path.join(done.workdir, 'README.md'), 'utf8'), 'committed original\n');
+    const calls = fs.readFileSync(path.join(f.helper, 'calls.log'), 'utf8');
+    runner.stop();
+    const restarted = f.makeRunner(); restarted.start();
+    assert.equal(f.store.jobRecord(job.id)?.status, 'needs_review');
+    assert.equal(f.store.jobRecord(job.id)?.turns, 1);
+    assert.equal(fs.readFileSync(path.join(f.helper, 'calls.log'), 'utf8'), calls);
   } finally { runner.stop(); }
 });
 

@@ -24,7 +24,7 @@ function fixture(t: any) {
   const call = (method: string, input: Record<string, unknown> = {}) => store.call(actor, method, input);
   const project = call('project_create', { name: 'Repo', root: repo, operation_id: randomUUID() }).project;
   const runners: Runner[] = [];
-  const runner = () => { const r = new Runner(store, home, { claude: { file: process.execPath, prefix: [FAKE] }, tickMs: 50 }); runners.push(r); return r; };
+  const runner = (tickMs = 50) => { const r = new Runner(store, home, { claude: { file: process.execPath, prefix: [FAKE] }, tickMs }); runners.push(r); return r; };
   t.after(() => {
     for (const r of runners) r.stop();
     try { execFileSync('git', ['-C', repo, 'worktree', 'prune'], { stdio: 'ignore' }); } catch {}
@@ -51,10 +51,42 @@ test('an advice job runs read-only in the project root and records the result', 
   assert.equal(f.call('project_resume', { project_id: f.project.id }).jobs.length, 0, 'finished jobs leave the briefing');
 });
 
+test('queued submission wakes an idle runner and records observed dispatch phases', async t => {
+  const f = fixture(t);
+  f.runner(30_000).start();
+  const job = f.submit('Wake the existing runner');
+  const done = await f.until(job.id, ['completed', 'failed']);
+  assert.equal(done.status, 'completed', done.error);
+  const timing = done.options.dispatch_timing;
+  assert.ok(Date.parse(timing.local_admission_finished_at) >= Date.parse(done.started_at));
+  assert.ok(Date.parse(timing.worker_started_at) >= Date.parse(timing.local_admission_finished_at));
+  assert.ok(Date.parse(timing.provider_reply_at) >= Date.parse(timing.worker_started_at));
+  assert.equal(timing.first_output_at, undefined, 'a buffered CLI provides no first streamed text observation');
+});
+
+test('a queued legacy one-off Claude job is refused before creating a workspace or starting a worker', async t => {
+  const f = fixture(t);
+  const result = f.call('air_tx', { operation_id: randomUUID(), packet: '@air1 p=new-advice\n#0 job route=codex "Review the supplied evidence"' });
+  const job = f.store.jobByRef(result.handles['0']);
+  f.store.db.prepare("UPDATE jobs SET route='claude' WHERE id=?").run(job.id);
+  assert.equal(f.store.projectRoot(job.project_id), null);
+  const worktrees = path.join(path.dirname(fs.realpathSync(f.home)), 'home-worktrees', 'one-off-reviews');
+  f.runner().start();
+  const done = await f.until(job.id, ['completed', 'failed']);
+  assert.equal(done.status, 'failed');
+  assert.match(done.error, /ONE_OFF_ROUTE_UNCONFINED/);
+  assert.equal(fs.existsSync(worktrees), false);
+  assert.equal(fs.existsSync(path.join(f.home, 'jobs', job.id, 'stdout.json')), false);
+});
+
 test('the CLI gets the prompt over stdin, read-only tools and no API credentials', async t => {
   const f = fixture(t);
   const before = process.env.ANTHROPIC_API_KEY; process.env.ANTHROPIC_API_KEY = 'sk-should-not-leak';
   t.after(() => { if (before === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = before; });
+  const ambientKey = 'agent_commons_job_id';
+  const ambientId = process.env[ambientKey];
+  process.env[ambientKey] = 'outer-fixture-job';
+  t.after(() => { if (ambientId === undefined) delete process.env[ambientKey]; else process.env[ambientKey] = ambientId; });
   const job = f.submit('ENV check', { model: 'opus' });
   f.runner().start();
   const done = await f.until(job.id, ['completed', 'failed']);
@@ -92,6 +124,20 @@ test('failures, unparseable output and timeouts are recorded as failed', async t
   assert.equal((await f.until(slow.id, ['failed', 'completed'])).error, 'TIMEOUT');
 });
 
+test('Claude failure envelopes with subtype success report authentication or a generic error', async t => {
+  const f = fixture(t);
+  const auth = f.submit('AUTH_EXPIRED');
+  const generic = f.submit('FAILED_SUCCESS_ENVELOPE');
+  const success = f.submit('Quote the phrase "Failed to authenticate:"');
+  f.runner().start();
+  const expired = await f.until(auth.id, ['failed', 'completed']);
+  assert.equal(expired.status, 'failed');
+  assert.equal(expired.error, 'CLAUDE_AUTH_REQUIRED: Claude Code sign-in required. Run claude auth login --claudeai.');
+  assert.match(expired.result, /^Failed to authenticate:/);
+  assert.equal((await f.until(generic.id, ['failed', 'completed'])).error, 'CLI_ERROR: error');
+  assert.equal((await f.until(success.id, ['failed', 'completed'])).status, 'completed');
+});
+
 test('cancel stops a queued job before it starts and a running job mid-way', async t => {
   const f = fixture(t);
   const running = f.submit('SLEEP a while'), queued = f.submit('never starts');
@@ -114,10 +160,16 @@ test('a job running when the service stopped becomes needs_review and is never r
   f.store.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(job.id);
   const pid = f.call('job_status', { job_id: job.id }).job.pid;
   assert(pid > 0);
+  const oldWorker = (first as any).active.get(job.id).child;
+  t.after(() => oldWorker.kill());
   (first as any).active.clear();
   f.runner().start();
   const reviewed = await f.until(job.id, ['needs_review']);
   assert.equal(reviewed.error, 'SERVICE_STOPPED_DURING_JOB');
+  assert.equal(reviewed.pid, null);
+  assert.equal(f.store.jobRecord(job.id)?.options.startup_worker.prior_pid, pid);
+  assert.doesNotThrow(() => process.kill(pid, 0), 'startup must leave the fixture process untouched');
+  oldWorker.kill();
   await sleep(300);
   assert.equal(f.call('job_status', { job_id: job.id }).job.status, 'needs_review');
   assert.equal(f.call('project_resume', { project_id: f.project.id }).jobs[0].id, job.id, 'needs_review jobs stay in the briefing');

@@ -1,6 +1,7 @@
 /** MCP tool catalog. Names match v1 so existing instructions keep working. */
 import { adapterIds } from './adapters/registry.ts';
 import { INTENTS, EFFORTS } from './adapters/types.ts';
+import { JOB_SUBMISSION_GUIDANCE } from './air/primer.ts';
 type Schema = Record<string, any>;
 const str = (description?: string, maxLength = 65536): Schema => ({ type: 'string', minLength: 1, maxLength, ...(description ? { description } : {}) });
 const strings = (description?: string): Schema => ({ type: 'array', items: { type: 'string', maxLength: 4096 }, maxItems: 200, ...(description ? { description } : {}) });
@@ -66,7 +67,7 @@ const tools: Tool[] = [
     properties: { project_id: projectId, name: str(undefined, 256), kind: str(undefined, 64), content: { type: 'string', maxLength: 4194304 }, operation_id: operationId },
     required: ['name', 'content', 'operation_id'] },
   { name: 'artifact_read', description: 'Read an artifact.', properties: { artifact_id: str(undefined, 256) }, required: ['artifact_id'] },
-  { name: 'job_submit', description: 'Delegate bounded work to a service-run worker that keeps going after this app closes. Omitting route defaults to "auto" (local, then subscription, then paid if cost=paid; workspace-read preference when ctx is empty; another model family for reviews). Route "claude" uses the Claude Code CLI on the subscription, never API billing: mode "advice" (default) is read-only in the project root; mode "edit" works in a new git worktree on branch ac/job-<id> with file-edit tools only (no shell) and leaves changes uncommitted for review. Route "codex" runs the Codex CLI on the ChatGPT subscription inside its own sandbox: read-only for advice; for edit, workspace-write in the job worktree, where it can also run sandboxed commands. Route "openai-api" sends one text request through the original central OpenAI helper, which alone admits and accounts for spending: advice only, no file access (put the needed excerpts in the prompt; never secrets), and it needs purpose, deliverable and max_cost_usd (failing fast with BUDGET_TOO_LOW when the estimated turn-1 reservation exceeds max_cost_usd). Do not manufacture or pad API work. Route "antigravity" sends one reasoning-only prompt through the guarded antigravity-helper on the included Google AI quota (no tools, no file access; put the needed excerpts in the prompt, never secrets): advice only, with task (explain, coding, complex or review) and optional effort and effort_reason; an ambiguous submission is left for review, never replayed.',
+  { name: 'job_submit', description: JOB_SUBMISSION_GUIDANCE + ' Delegate bounded work to a service-run worker that keeps going after this app closes. Omitting route defaults to "auto" (local, then subscription, then paid if cost=paid; workspace-read preference when ctx is empty; another model family for reviews). Route "claude" uses the Claude Code CLI on the subscription, never API billing: mode "advice" (default) is read-only in the project root; mode "edit" works in a new git worktree on branch ac/job-<id> with file-edit tools only (no shell) and leaves changes uncommitted for review. Route "codex" runs the Codex CLI on the ChatGPT subscription inside its own sandbox: read-only for advice; for edit, workspace-write in the job worktree, where it can also run sandboxed commands. Route "openai-api" sends one text request through the original central OpenAI helper, which alone admits and accounts for spending: advice only, no file access (put the needed excerpts in the prompt; never secrets), and it needs purpose, deliverable and max_cost_usd (failing fast with BUDGET_TOO_LOW when the estimated turn-1 reservation exceeds max_cost_usd). Do not manufacture or pad API work. Route "antigravity" sends one reasoning-only prompt through the guarded antigravity-helper on the included Google AI quota (no tools, no file access; put the needed excerpts in the prompt, never secrets): advice only, with task (explain, coding, complex or review) and optional effort and effort_reason; an ambiguous submission is left for review, never replayed.',
     properties: { project_id: projectId, task_id: taskId, route: { type: 'string', enum: [...adapterIds(), 'auto'], description: 'Default "auto": the service picks (local, then subscription, then paid; workspace-read preference when ctx is empty; another model family for reviews; never paid without cost=paid and the spend fields).' }, mode: { type: 'string', enum: ['advice', 'edit'] },
       cost: { type: 'string', enum: ['local', 'sub', 'paid'], description: 'route=auto only: the billing classes allowed (default sub).' },
       shell: { type: 'boolean', description: 'route=auto, edit jobs: the worker needs to run commands.' },
@@ -79,6 +80,8 @@ const tools: Tool[] = [
       effort_reason: str('antigravity only: one line (up to 240 characters) on why this effort fits.', 240),
       prompt: str('Complete, self-contained instructions. claude workers also see the files; openai-api workers see only this prompt.', 200000),
       model: str('Optional model override (defaults to the route profile).', 128), effort: str(undefined, 32),
+      reasoning_mode: { type: 'string', enum: ['standard', 'pro'], description: 'OpenAI API reasoning mode (Standard by default). Pro is for supported single-request advisory jobs without tools.' },
+      repair: { type: 'string', enum: ['auto', 'off'] },
       timeout_minutes: { type: 'integer', minimum: 1, maximum: 240, description: 'Default 30 (claude), 10 (openai-api, max 15) or 15 (antigravity, max 60).' },
       max_cost_usd: str('openai-api only: explicit ceiling in USD, e.g. "0.25" (a limit, not an amount to spend).', 16),
       max_output_tokens: { type: 'integer', minimum: 256, maximum: 65536, description: 'openai-api only; default 8192, include room for reasoning.' },
@@ -101,17 +104,19 @@ const tools: Tool[] = [
 const pid = str('Project handle (p1) or ID.', 256);
 const opid = str('Idempotency key; reuse it to retry.', 256);
 const AIR: Record<string, Tool> = {
-  air_sync: { name: 'air_sync', description: 'AIR-T read: changes since your last air_sync (snapshot on the first), one line per item: P T D C G M A J, plus R route status. Give root (workspace path) or project_id. task_id: one task only (keeps your read position). include_spec: grammar.',
+  air_sync: { name: 'air_sync', description: 'AIR-T project briefing and route status. Use root or project_id. include_spec=true returns grammar.',
     properties: { project_id: pid, root: str('Workspace path.', 4096), task_id: str('Task handle or ID.', 256),
       since_seq: { type: 'integer', minimum: 0, description: 'Read from here (0 = snapshot).' },
       include_spec: { type: 'boolean' }, advance_cursor: { type: 'boolean', description: 'false = peek.' } } },
-  air_tx: { name: 'air_tx', description: 'AIR-T write: atomic, idempotent packet. "@air1 [p=] [op=]", then "#k opcode key=value \\"text\\""; #j refers to an earlier node. Includes out for job feedback. See air_sync include_spec=true for opcodes. Reply "@air1 ok ..." with handles, or "@air1 err ...".',
+  air_tx: { name: 'air_tx', description: 'Atomic AIR-T write. Start @air1 and number each node. See air_sync include_spec=true. ' + JOB_SUBMISSION_GUIDANCE,
     properties: { project_id: pid, packet: str(undefined, 65536), operation_id: opid }, required: ['packet', 'operation_id'] },
-  air_get: { name: 'air_get', description: 'AIR-T detail: all fields for up to 25 handles or IDs, e.g. "t4,d19,c42,g3,j5,a8:1-120" (artifact lines); "tools" lists shared skills, MCP servers and CLIs. grep filters artifact lines. raw: exact full text (10 max).',
+  air_plan: { name: 'air_plan', description: 'Read-only routing preview for one AIR-T job packet. Never submits.',
+    properties: { project_id: pid, packet: str(undefined, 65536) }, required: ['packet'] },
+  air_get: { name: 'air_get', description: 'Read up to 25 handles or IDs. Use a8:1-120 for artifact lines or tools for the tool catalog. raw returns exact text (10 max).',
     properties: { handles: str(undefined, 4096), grep: str(undefined, 256), max_chars: { type: 'integer', minimum: 20, maximum: 200000, description: 'Per-field cap (16000).' },
       raw: { type: 'boolean' } },
     required: ['handles'] },
-  air_wait: { name: 'air_wait', description: 'AIR-T: wait for all listed jobs (or the first with any), then show their J lines. Reply "@air1 wait n= done= [timeout=1]".',
+  air_wait: { name: 'air_wait', description: 'Wait for up to 10 jobs, or the first with any=true. Returns AIR job lines.',
     properties: { handles: str('Job handles or IDs, up to 10.', 4096), wait_seconds: { type: 'integer', minimum: 1, maximum: 50, description: 'Default 30.' },
       any: { type: 'boolean' }, max_chars: { type: 'integer', minimum: 20, maximum: 200000 }, brief: { type: 'boolean' } },
     required: ['handles'] },
@@ -119,11 +124,11 @@ const AIR: Record<string, Tool> = {
     properties: { project_id: pid, name: str(undefined, 256), kind: str(undefined, 64), content: { type: 'string', maxLength: 4194304 }, operation_id: opid },
     required: ['name', 'content', 'operation_id'] },
 };
-tools.push(AIR.air_tx, AIR.air_sync, AIR.air_get, AIR.air_wait);
+tools.push(AIR.air_tx, AIR.air_sync, AIR.air_get, AIR.air_wait, AIR.air_plan);
 
 /** "full": every JSON tool plus the AIR tools (the default). "air": only the AIR tools, set by toolProfile in a connection file. */
 export type ToolProfile = 'full' | 'air';
-const PROFILES: Record<ToolProfile, Tool[]> = { full: tools, air: [AIR.air_sync, AIR.air_tx, AIR.air_get, AIR.air_wait, AIR.art_put] };
+const PROFILES: Record<ToolProfile, Tool[]> = { full: tools, air: [AIR.air_sync, AIR.air_tx, AIR.air_get, AIR.air_wait, AIR.art_put, AIR.air_plan] };
 export function profileOf(value: unknown): ToolProfile {
   if (value === undefined || value === null || value === 'full') return 'full';
   if (value === 'air') return 'air';

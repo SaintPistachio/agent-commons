@@ -90,7 +90,7 @@ test('stopping the service ends a pending air_wait promptly', async t => {
 });
 
 test('air_wait is the fifth AIR tool and is in the full catalog too', () => {
-  assert.deepEqual(listedTools('air').map(tool => tool.name), ['air_sync', 'air_tx', 'air_get', 'air_wait', 'art_put']);
+  assert.deepEqual(listedTools('air').map(tool => tool.name), ['air_sync', 'air_tx', 'air_get', 'air_wait', 'art_put', 'air_plan']);
   assert.ok(listedTools('full').some(tool => tool.name === 'air_wait'));
 });
 

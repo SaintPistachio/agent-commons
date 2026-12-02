@@ -41,7 +41,7 @@ test('the production worker gate blocks direct, automatic and previously queued 
   assert.throws(() => submit('auto'), { code: 'NO_ELIGIBLE_ROUTE' });
   assert.throws(() => submit('api', { tools: 'custom' }), { code: 'WORKER_TOOLSET_GATED' });
   const room = store.call(participant, 'air_tx', {
-    project_id: project.id, packet: '@air1\n#0 ropen subj="Review" seats=claude,codex "Review the project"', operation_id: randomUUID(),
+    project_id: project.id, packet: '@air1\n#0 ropen subj="Review" mode=parallel seats=claude,codex "Review the project"', operation_id: randomUUID(),
   });
   assert.throws(() => store.call(participant, 'air_tx', {
     project_id: project.id, packet: `@air1\n#0 rstep g=${room.handles['0']} "Review it"`, operation_id: randomUUID(),
@@ -208,7 +208,7 @@ test('operator worker-policy.json enables local CLI routes, rejects malformed po
     assert.equal(editJob.mode, 'edit');
     const room = optedIn.call(participant, 'air_tx', {
       project_id: project.id,
-      packet: '@air1\n#0 ropen subj="Local room" seats=claude,codex "Review"\n#1 rstep g=#0 "Run round 1"',
+      packet: '@air1\n#0 ropen subj="Local room" mode=parallel seats=claude,codex "Review"\n#1 rstep g=#0 "Run round 1"',
       operation_id: randomUUID(),
     });
     assert.match(room.handles['1'], /^g1@r1\(/);

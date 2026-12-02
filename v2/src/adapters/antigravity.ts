@@ -2,7 +2,9 @@
  * antigravity: one reasoning-only Run through Agent Commons' own copy of the guarded antigravity helper
  * (v2/helpers/antigravity, shipped with each release, never modified here) on the included Google AI quota.
  */
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
+import { readAntigravityAcpQuota } from './antigravity-quota.ts';
+import { UsageContractViolation } from './types.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,14 +13,19 @@ import type { Json } from '../store.ts';
 import { fail } from '../errors.ts';
 import { optText } from '../validate.ts';
 import { profileGrid, type Active, type PlatformAdapter, type ProbeContext, type ProbeResult, type RouteCommand, type RunContext, type UsageObservation, type UsageSnapshot, type UsageWindow } from './types.ts';
-import { hashFile, helperCall, killTree, openOutputs, replyUsage, workerEnv } from './shared.ts';
+import { hashFile, helperCall, openOutputs, replyUsage, stopChild, workerEnv } from './shared.ts';
+import { spawnLocalWorker } from '../worker-supervisor.ts';
+import { reportedCooldownUntil } from '../cooldown.ts';
 import { metadataEfforts, metadataFamily, metadataModel, metadataModels } from './inventory.ts';
 import { acceptedAntigravityIdentity, antigravityInventorySummary, currentAntigravityProfiles, profileState,
   projectAntigravityInventory, saveAntigravityInventory, type SeedProfile } from './antigravity-inventory.ts';
 import { ENTITLEMENT_ERROR_PATTERN, estimateExpectedCostUsd, modelPricing } from './model-pricing.ts';
 import {
   acpInventorySummary,
+  acpBinaryPath,
+  acpFingerprint,
   launchAntigravityAcp,
+  isAntigravityQuotaNotice,
   probeAntigravityAcp,
   projectAcpDiscoveries,
   resolveAntigravityAcp,
@@ -33,6 +40,8 @@ import type { Consumption, ConsumptionRun, ModelDiscoveries, ModelDiscovery, Poo
 const PRE_RUN_GATES = new Set(['NO_ELIGIBLE_MODEL', 'REVALIDATION_REQUIRED', 'REVALIDATION_BUSY', 'NOT_ACTIVATED', 'QUOTA_EXHAUSTED', 'QUOTA_UNKNOWN', 'MODEL_UNAVAILABLE',
   'INVALID_INPUT', 'SETUP_MISSING', 'CREDITS_ENABLED', 'HOOKS_CONFIGURED', 'AUTH_OVERRIDE',
   'AMBIENT_CUSTOMIZATIONS', 'MCP_CONFIGURED']);
+const JOB_TASKS = ['explain', 'coding', 'complex', 'review'];
+const JOB_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 function seedProfiles(): SeedProfile[] {
   // Read-only: the helper owns its catalog, validation and approval records.
@@ -94,7 +103,8 @@ function exhaustionReply(job: Json, ctx: RunContext, reply: Json): Json {
   const message = String(reply.error ?? '');
   const groups = [...new Set(profiles.flatMap(p => p.quota_limits.map(q => q.group)))];
   const model = reply.reported_model ?? reply.selected_model ?? job.model;
-  const pool = groups.find(group => message.toLowerCase().includes(group.toLowerCase()))
+  const thirdParty = /\bthird-party quota reached\b/i.test(message) ? 'Claude and GPT models' : undefined;
+  const pool = thirdParty ?? groups.find(group => message.toLowerCase().includes(group.toLowerCase()))
     ?? (/\bargon\b/i.test(message) ? 'Gemini 4 Argon'
       : /\bgemini\b/i.test(message) ? 'Gemini Models'
       : /\b(claude|gpt)\b/i.test(message) ? 'Claude and GPT models' : undefined)
@@ -109,12 +119,19 @@ function exhaustionReply(job: Json, ctx: RunContext, reply: Json): Json {
     ?? limits.find(limit => /\b(hour|five)\b/i.test(message) && /hour/i.test(limit))
     ?? 'exhaustion';
   const existing = [...observations, ...ctx.usage()].find(row => row.pool === pool && row.window === window);
-  const iso = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/.exec(message)?.[0];
-  const reset = reply.resets_at ?? existing?.resets_at ?? iso;
+  const reset = reply.resets_at ?? reportedCooldownUntil(message) ?? existing?.resets_at;
   const resets_at = typeof reset === 'string' && Date.parse(reset) > Date.now() ? reset : null;
   const base = Array.isArray(reply.quota_after) ? reply.quota_after
     : Array.isArray(reply.quota_before) ? reply.quota_before : [];
   return { ...reply, quota_after: [...base, { group: pool, limit: window, remaining_percent: 0, resets_at }] };
+}
+
+function classifyQuotaFailure(job: Json, ctx: RunContext, reported: Json) {
+  const reply = exhaustionReply(job, ctx, reported);
+  const { profiles } = routingProfiles(job, ctx);
+  const rows = mergedUsage(job, ctx, reply);
+  const allClosed = profiles.length > 0 && profiles.every(p => profileState(p, rows) === 'closed');
+  return { error: `${allClosed ? 'QUOTA_EXHAUSTED' : 'AG_POOL_EXHAUSTED'}: ${reply.error ?? ''}`.trim(), reply };
 }
 
 const EFFORT_RANK = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -188,7 +205,7 @@ function familyRequirements(family: string, profiles: SeedProfile[], evidence: P
   });
 }
 
-function routingProfiles(job: Json, ctx: RunContext): { profiles: SeedProfile[]; requirements: Map<string, PoolRequirement[]> } {
+function routingProfiles(job: Json, ctx: Pick<RunContext, 'home' | 'store'>): { profiles: SeedProfile[]; requirements: Map<string, PoolRequirement[]> } {
   const seed = availableProfiles(ctx.home);
   const evidence = ctx.store.poolEvidence(job.route);
   const runs = ctx.store.consumptionRuns(job.route);
@@ -200,6 +217,25 @@ function routingProfiles(job: Json, ctx: RunContext): { profiles: SeedProfile[];
       .flatMap(row => row.windows.map(limit => ({ group: row.pool, limit }))),
   }));
   return { profiles, requirements };
+}
+
+/** Explicit native review models, eligible for the account and ordered for whole-workload groups. */
+function antigravityGroupModels(store: RunContext['store'], home: string, ordinaryEffort?: string) {
+  const { profiles } = routingProfiles({ route: 'antigravity' }, { home, store });
+  const quota = store.usageFor('antigravity');
+  // Workload instructions still ask for a review. The helper's task selects the validation profile for the pinned variant.
+  const taskOf = (p: SeedProfile) => p.tasks.includes('review') ? 'review'
+    : ordinaryEffort && (p.tasks.includes('coding') ? 'coding' : p.tasks.includes('explain') ? 'explain' : undefined);
+  const google = profiles.filter(p => vendor(p.family) === 'google' && taskOf(p) && (!ordinaryEffort || p.effort === ordinaryEffort)
+    && profileState(p, quota) !== 'closed').sort((a, b) => {
+    const knownOpen = (p: SeedProfile) => Number(profileState(p, quota) === 'open');
+    return Number(b.family === 'gemini-4-neon') - Number(a.family === 'gemini-4-neon') || knownOpen(b) - knownOpen(a);
+  }).map(profile => ({ model: profile.model, effort: profile.effort, task: taskOf(profile) || undefined, maker: 'google' }));
+  if (!store.routeUsageExhausted('claude')) return google;
+  const opus = profiles.filter(p => /^claude-opus-/.test(p.family) && p.tasks.includes('review') &&
+    p.effort === (ordinaryEffort === 'medium' ? 'high' : ordinaryEffort ?? 'high') && profileState(p, quota) !== 'closed')
+    .map(profile => ({ model: profile.model, effort: profile.effort, task: 'review', maker: 'anthropic', quotaFallback: true }));
+  return [...google, ...opus];
 }
 
 function poolEvidenceStatus(evidence: PoolEvidence[], runs: ConsumptionRun[]): string[] {
@@ -233,8 +269,11 @@ function fitAntigravityEffort(profiles: SeedProfile[], task: string, requestedEf
     return requestedEffort ? { effort: requestedEffort } : {};
   }
   const rank = (e: string) => EFFORT_RANK.indexOf(e);
-  const efforts = [...new Set(forTask.map(p => p.effort))].sort((a, b) => rank(a) - rank(b));
-  const fitted = efforts.find(e => rank(e) > rank(requestedEffort)) ?? efforts[efforts.length - 1];
+  const requestedRank = rank(requestedEffort);
+  const ceiling = Math.max(requestedRank, rank('high'));
+  const efforts = [...new Set(forTask.map(p => p.effort))].filter(e => rank(e) <= ceiling).sort((a, b) => rank(a) - rank(b));
+  const fitted = efforts.find(e => rank(e) > requestedRank) ?? efforts[efforts.length - 1];
+  if (!fitted) return { effort: requestedEffort };
   return { effort: fitted, fit: { requested: requestedEffort, used: fitted, reason: `no validated ${task} model at ${requestedEffort}` } };
 }
 
@@ -247,6 +286,8 @@ function steer(job: Json, ctx: RunContext): { family?: string; effort?: string; 
   if (job.model || explicit) {
     if (independent && [job.model, explicit].some(model => vendor(model) === target))
       return { error: 'AG_NO_INDEPENDENT_POOL' };
+    if ([job.model, explicit].some(model => vendor(model) === 'anthropic') && !ctx.store.routeUsageExhausted('claude'))
+      return { error: 'MODEL_UNAVAILABLE: Antigravity Claude models are reserved for direct Claude quota exhaustion' };
     return typeof explicit === 'string' ? { family: explicit } : {};
   }
 
@@ -255,24 +296,24 @@ function steer(job: Json, ctx: RunContext): { family?: string; effort?: string; 
   // The helper validates exact task/effort pairs. When the requested effort has none for this task, use the nearest
   // validated effort above it (never below while a higher one exists), so the job runs at the right level first time.
   const routing = routingProfiles(job, ctx);
-  const forTask = routing.profiles.filter(p => p.tasks.includes(task));
-  const fitted = fitAntigravityEffort(routing.profiles, task, job.effort ?? undefined);
-  let effort = fitted.effort;
-  if (fitted.fit) ctx.annotate({ ag_effort_fit: fitted.fit });
-  const profiles = forTask.filter(p => !effort || p.effort === effort);
-  if (!profiles.length) return independent ? { error: 'AG_NO_INDEPENDENT_POOL' } : { effort };
-  const eligible = profiles.filter(p => !independent || vendor(p.family) !== target);
-  if (!eligible.length) return { error: 'AG_NO_INDEPENDENT_POOL' };
   const rows = ctx.usage();
-  const open = eligible.filter(p => profileState(p, rows) === 'open');
-  const unknown = eligible.filter(p => profileState(p, rows) === 'unknown');
-  // Unknown quota is not exhaustion. For independent work we must still pin the family,
-  // otherwise the helper could choose the vendor being reviewed.
-  const candidates = open.length ? open : independent ? unknown : [];
-  if (!candidates.length) {
-    if (independent) return { error: 'AG_NO_INDEPENDENT_POOL' };
-    return unknown.length ? { effort } : { error: 'AG_NO_OPEN_POOL' };
+  const google = routing.profiles.filter(p => vendor(p.family) === 'google' && target !== 'google');
+  const useClaude = !google.some(p => p.tasks.includes(task) && profileState(p, rows) !== 'closed')
+    && target !== 'anthropic' && ctx.store.routeUsageExhausted('claude');
+  const allowed = useClaude ? routing.profiles.filter(p => vendor(p.family) === 'anthropic') : google;
+  const forTask = allowed.filter(p => p.tasks.includes(task));
+  const fitted = fitAntigravityEffort(allowed, task, job.effort ?? undefined);
+  let effort = fitted.effort;
+  if (fitted.fit) {
+    if (o.repair_policy === 'off') return { error: `MODEL_UNAVAILABLE: ${fitted.fit.reason}` };
+    ctx.annotate({ ag_effort_fit: fitted.fit });
   }
+  const profiles = forTask.filter(p => !effort || p.effort === effort);
+  const open = profiles.filter(p => profileState(p, rows) === 'open');
+  const unknown = profiles.filter(p => profileState(p, rows) === 'unknown');
+  // Pin an eligible maker even when quota has not been observed.
+  const candidates = open.length ? open : unknown;
+  if (!candidates.length) return { error: independent ? 'AG_NO_INDEPENDENT_POOL' : 'AG_NO_OPEN_POOL' };
   const nextReset = (profile: SeedProfile): number => Math.min(...profile.quota_limits.map(required => {
     const row = rows.find(r => r.pool === required.group && r.window === required.limit);
     return row?.resets_at ? Date.parse(row.resets_at) : Infinity;
@@ -286,9 +327,7 @@ function steer(job: Json, ctx: RunContext): { family?: string; effort?: string; 
   const chosen = candidates[0];
   ctx.annotate({ ag_steer: {
     family: chosen.family,
-    reason: independent
-      ? `Validated task/effort; independent ${open.length ? 'open' : 'unknown quota'} pool, earliest known reset, then helper preference.`
-      : 'Validated task/effort; open pool, earliest known reset, then helper preference.',
+    reason: `${useClaude ? 'Direct Claude quota exhausted; Anthropic fallback' : 'Google model'}; validated task/effort, ${open.length ? 'open' : 'unknown quota'} pool, earliest reset, then helper preference.`,
     pools: [...new Set(chosen.quota_limits.map(q => q.group))],
     requirements: routing.requirements.get(chosen.family) ?? [],
   } });
@@ -315,31 +354,128 @@ export function resolveAntigravity(): RouteCommand | undefined {
  * anything that may have reached the provider without a terminal answer is left for review, never replayed.
  */
 function launch(job: Json, ctx: RunContext): void {
-  const steering = steer(job, ctx);
-  if (steering.error) return ctx.finish('failed', { error: steering.error });
-  const acp = resolveAntigravityAcp(ctx.options);
+  let qualified = ctx.options.antigravity ? undefined : ctx.store.platformState('antigravity');
+  let acp = resolveAntigravityAcp(ctx.options, undefined, qualified?.bin_path);
+  if (!acp && qualified?.bin_source === 'acp' && !ctx.options.antigravity)
+    return ctx.finish('failed', { error: 'ACP_BINARY_UNAVAILABLE: run a fresh probe' });
   if (acp) {
-    return launchAntigravityAcp(
+    const checking: Active = {};
+    ctx.track(checking);
+    const verify = async (refreshed = false): Promise<void> => {
+      if (!acp) throw new Error('ACP executable is unavailable');
+      const recover = async (reason: string) => {
+        if (refreshed || !ctx.options.reprobeAntigravity) throw new Error(reason);
+        await ctx.options.reprobeAntigravity();
+        if (ctx.active() !== checking) return;
+        if (checking.reason) return ctx.finish(checking.reason === 'CANCELLED' ? 'cancelled' : 'failed', { error: checking.reason });
+        qualified = ctx.store.platformState('antigravity');
+        acp = resolveAntigravityAcp(ctx.options, undefined, qualified?.bin_path);
+        return verify(true);
+      };
+      if (qualified?.probe_state !== 'verified' || qualified.bin_source !== 'acp' || !qualified.bin_selected_path || !qualified.binary_sha256)
+        return recover('ACP requires a successful probe for the selected binary');
+      const target = acpBinaryPath(acp);
+      if (!sameCliPath(qualified.bin_selected_path, target) || await acpFingerprint(acp) !== qualified.binary_sha256)
+        return recover('ACP binary changed after its probe');
+      const identity = JSON.stringify([qualified.bin_selected_path, qualified.bin_version, qualified.binary_sha256]);
+      let quota: UsageSnapshot | undefined;
+      let quotaError: string | undefined;
+      const quotaStarted = performance.now();
+      let sharedQuotaProbe = false;
+      if (qualified.usage_blocked_identity !== identity) {
+        ctx.markPhase?.('quota_lookup_started_at');
+        try {
+          quota = await readAntigravityAcpQuota({ ...acp, file: target }, qualified.binary_sha256,
+            () => { sharedQuotaProbe = true; });
+        } catch (error) {
+          quotaError = error instanceof UsageContractViolation ? 'acp:quota_reported_model_work' : 'acp:quota_unavailable';
+        } finally {
+          if (ctx.active() === checking) ctx.markPhase?.('quota_lookup_finished_at');
+        }
+      }
+      if (ctx.active() === checking) ctx.annotate({ ag_quota_probe: {
+        elapsed_ms: Math.round(performance.now() - quotaStarted),
+        outcome: quota ? 'observed' : quotaError ?? 'skipped',
+        account_binding: 'unverified',
+        ...(quota ? { auth_scope: 'local-sign-in' } : {}),
+        shared: sharedQuotaProbe,
+      } });
+      const current = ctx.store.platformState('antigravity');
+      if (current?.bin_path !== qualified.bin_path || current?.last_probe_at !== qualified.last_probe_at)
+        return recover('ACP selection changed during verification');
+      if (ctx.active() !== checking) return;
+      if (checking.reason) return ctx.finish(checking.reason === 'CANCELLED' ? 'cancelled' : 'failed', { error: checking.reason });
+      if (quota) {
+        ctx.store.transaction(() => {
+          ctx.store.recordUsageMeta('antigravity', { clearError: true });
+          ctx.store.recordUsage('antigravity', quota.rows, quota.source, undefined, false, quota.completeInventory);
+        });
+      } else if (quotaError) {
+        ctx.store.recordUsageError('antigravity', { kind: quotaError, method: 'Status', at: new Date().toISOString() });
+        if (quotaError === 'acp:quota_reported_model_work') {
+          ctx.store.blockUsageRead('antigravity', identity);
+          return ctx.finish('failed', { error: 'AG_NO_OPEN_POOL: Antigravity quota command reported a model turn' });
+        }
+      }
+      const qualification = job.options?.ag_receipt_qualification;
+      if (qualification && (qualification !== qualified.binary_sha256 || !quota || !quota.rows.some(row =>
+        row.pool === 'Gemini Models' && !row.closed && (row.remaining_percent ?? 0) > 0)))
+        return ctx.finish('failed', { error: 'ACP_BEFORE_SUBMISSION: receipt qualification needs the same executable and fresh available Gemini quota' });
+      const receiptSchema = ctx.store.antigravityGroupReceiptSchema(qualified);
+      if (job.options?.workload && ctx.options.reprobeAntigravity && receiptSchema === undefined)
+        return ctx.finish('failed', { error: 'ACP_BEFORE_SUBMISSION: Antigravity executable has no qualified receipt decoder' });
+      const usage = quota ? ctx.usage() : [];
+      const steering = steer(job, { ...ctx, usage: () => usage });
+      if (steering.error) return ctx.finish('failed', { error: steering.error });
+      const maker = vendor(steering.family ?? job.model) ?? 'google';
+      // Whole-workload seats and explicit requests pin a model, so recheck its pool before sending the prompt.
+      const pool = maker === 'google' ? 'Gemini Models' : 'Claude and GPT models';
+      const known = usage.filter(row => row.pool === pool && !row.stale);
+      const exact = routingProfiles(job, ctx).profiles.find(profile => profile.model === job.model);
+      if (known.some(row => row.closed || row.remaining_percent === 0) || (exact && profileState(exact, usage) === 'closed'))
+        return ctx.finish('failed', { error: `AG_NO_OPEN_POOL: ${pool} has an exhausted quota window` });
+      if (maker === 'anthropic' && !['Weekly Limit Remaining', 'Five Hour Limit Remaining']
+        .every(window => known.some(row => row.window === window && row.remaining_percent !== null)))
+        return ctx.finish('failed', { error: 'AG_NO_OPEN_POOL: fresh Antigravity Claude quota is unverified' });
+      if (await acpFingerprint(acp) !== qualified.binary_sha256)
+        return recover('ACP binary changed after its probe');
+      if (ctx.active() !== checking) return;
+      if (checking.reason) return ctx.finish(checking.reason === 'CANCELLED' ? 'cancelled' : 'failed', { error: checking.reason });
+      ctx.annotate({ cli: { path: target, version: qualified.bin_version, transport: 'acp' },
+        ag_quota_check: quota ? quota.source : 'unavailable' });
+      launchAntigravityAcp(
       job,
       ctx,
-      acp,
-      { family: steering.family, effort: steering.effort, availableProfiles: availableProfiles(ctx.home) },
+      { ...acp, file: target },
+      { family: steering.family, effort: steering.effort, maker,
+        availableProfiles: availableProfiles(ctx.home).filter(profile => vendor(profile.family) === maker) },
       {
         vendor,
-        classifyQuotaFailure(failedJob, failedCtx, message, reportedModel) {
-          const reply = exhaustionReply(failedJob, failedCtx, {
+        qualifiedVersion: qualified.bin_version ?? undefined,
+        receiptSchema: qualification ? 1 : receiptSchema,
+        classifyQuotaFailure(failedJob, failedCtx, message, attemptedModel) {
+          return classifyQuotaFailure(failedJob, failedCtx, {
             error_code: 'QUOTA_EXHAUSTED',
             error: message,
-            reported_model: reportedModel,
+            selected_model: attemptedModel,
           });
-          const { profiles } = routingProfiles(failedJob, failedCtx);
-          const rows = mergedUsage(failedJob, failedCtx, reply);
-          const allClosed = profiles.length > 0 && profiles.every(p => profileState(p, rows) === 'closed');
-          return { error: `${allClosed ? 'QUOTA_EXHAUSTED' : 'AG_POOL_EXHAUSTED'}: ${message}`.trim(), reply };
         },
       },
-    );
+      );
+    };
+    void verify().catch(error => {
+      if (ctx.active() !== checking) return;
+      if (checking.reason) return ctx.finish(checking.reason === 'CANCELLED' ? 'cancelled' : 'failed', { error: checking.reason });
+      ctx.finish('failed', { error: ctx.options.reprobeAntigravity
+        ? `ACP_BEFORE_SUBMISSION: ${String(error.message).slice(0, 250)}`
+        : `CLI_ERROR: ${String(error.message).slice(0, 250)}; run a fresh probe` });
+    });
+    return;
   }
+  const steering = steer(job, ctx);
+  if (steering.error) return ctx.finish('failed', { error: steering.error });
+  if (job.options?.toolset?.builtin === 'project')
+    return ctx.finish('failed', { error: 'PROJECT_TOOLS_REQUIRE_ACP: Antigravity requires a qualified ACP worker for project tools' });
   const command = ctx.options.antigravity ?? resolveAntigravity();
   if (!command) return ctx.finish('failed', { error: 'ROUTE_EXECUTABLE_NOT_FOUND' });
   const o = job.options ?? {};
@@ -361,12 +497,12 @@ function launch(job: Json, ctx: RunContext): void {
   const [stdout, stderr] = openOutputs(ctx.dir);
   let child: ChildProcess;
   try {
-    child = spawn(command.file, args, { cwd: ctx.dir, env, stdio: ['ignore', stdout, stderr], windowsHide: true, detached: process.platform !== 'win32' });
+    child = spawnLocalWorker(command.file, args, { cwd: ctx.dir, env, stdio: ['ignore', stdout, stderr], windowsHide: true, detached: process.platform !== 'win32' });
   } catch (error) {
     fs.closeSync(stdout); fs.closeSync(stderr);
     return ctx.finish('failed', { error: 'SPAWN_FAILED_BEFORE_SUBMISSION: ' + String((error as Error).message).slice(0, 300) });
   }
-  const timer = setTimeout(() => { const a = ctx.active(); if (a && !a.reason) { a.reason = 'TIMEOUT'; if (child.pid) killTree(child.pid); } }, job.timeout_ms);
+  const timer = setTimeout(() => { const a = ctx.active(); if (a && !a.reason) { a.reason = 'TIMEOUT'; stopChild(child); } }, job.timeout_ms);
   const active: Active = { child, timer };
   ctx.track(active);
   // Only a spawn failure (no pid) is recorded; other 'error' events must not suppress the timeout kill.
@@ -390,6 +526,10 @@ function complete(job: Json, ctx: RunContext, code: number | null, reason?: stri
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.status === 'string') reply = parsed;
   } catch { /* handled below */ }
   if (reply) {
+    if (reply.status === 'SUCCESS' && typeof reply.response === 'string' && isAntigravityQuotaNotice(reply.response)) {
+      const refused = classifyQuotaFailure(job, ctx, { ...reply, status: 'BLOCKED', error_code: 'QUOTA_EXHAUSTED', error: reply.response });
+      return ctx.finish('failed', { exit_code: code, error: refused.error, ...replyUsage(refused.reply) }, refused.reply);
+    }
     reply = exhaustionReply(job, ctx, reply);
     const family = vendor(reply.reported_model) ?? vendor(reply.selected_model);
     if (family) ctx.annotate({ effective_family: family });
@@ -412,15 +552,9 @@ function complete(job: Json, ctx: RunContext, code: number | null, reason?: stri
     || (reply.status === 'BLOCKED' && PRE_RUN_GATES.has(helperCode)
       && reply.submission_state === undefined && reply.run_id === undefined && reply.process_id === undefined));
   if (notSubmitted) {
-    let error = `HELPER_BLOCKED: ${helperCode}`;
-    if (helperCode === 'QUOTA_EXHAUSTED') {
-      const { profiles } = routingProfiles(job, ctx);
-      const rows = mergedUsage(job, ctx, reply!);
-      // A task-specific or unknown pool refusal is not a route-wide quota stop.
-      const allClosed = profiles.length > 0 && profiles.every(p => profileState(p, rows) === 'closed');
-      error = `${allClosed ? 'QUOTA_EXHAUSTED' : 'AG_POOL_EXHAUSTED'}: ${reply!.error ?? ''}`.trim();
-    }
-    return ctx.finish(reason === 'CANCELLED' ? 'cancelled' : 'failed', { exit_code: code, error }, reply!);
+    const failure = helperCode === 'QUOTA_EXHAUSTED' ? classifyQuotaFailure(job, ctx, reply!)
+      : { error: `HELPER_BLOCKED: ${helperCode}`, reply: reply! };
+    return ctx.finish(reason === 'CANCELLED' ? 'cancelled' : 'failed', { exit_code: code, error: failure.error }, failure.reply);
   }
   // Submitted and the provider answered with a known, unusable outcome (for example invalid output).
   if (reply?.terminal_received === true && !reason)
@@ -430,11 +564,16 @@ function complete(job: Json, ctx: RunContext, code: number | null, reason?: stri
 }
 
 async function discover(ctx: ProbeContext): Promise<ModelDiscoveries> {
-  const acp = resolveAntigravityAcp(ctx.options, ctx.overrides);
+  const acp = resolveAntigravityAcp(ctx.options, ctx.overrides, ctx.binPath);
   if (acp) {
-    const res = await probeAntigravityAcp(acp);
+    const command = { ...acp, file: acpBinaryPath(acp) };
+    const fingerprint = await acpFingerprint(command);
+    if (ctx.selectedFingerprint !== undefined && fingerprint !== ctx.selectedFingerprint)
+      throw new Error('ACP discovery requires a matching qualified binary');
+    const res = await probeAntigravityAcp(command);
     if (!res.ok) throw new Error(res.reason);
-    saveAcpCatalog(ctx.home, res.snapshot, new Date().toISOString());
+    if (await acpFingerprint(acp) !== fingerprint) throw new Error('ACP binary changed during discovery');
+    saveAcpCatalog(ctx.home, res.snapshot, new Date().toISOString(), fingerprint);
     return projectAcpDiscoveries(res.snapshot, new Set(seedProfiles().map(p => p.model)));
   }
   // Injected offline fixtures cover persisted legacy shapes without launching a native helper.
@@ -498,19 +637,20 @@ function antigravityCliPath(ctx: ProbeContext): string {
  * never writes the record and never marks the route verified on its own: only the helper's Probe approves.
  */
 async function probe(ctx: ProbeContext): Promise<ProbeResult> {
-  const acp = resolveAntigravityAcp(ctx.options, ctx.overrides);
+  const acp = resolveAntigravityAcp(ctx.options, ctx.overrides, ctx.binPath);
   if (acp) {
-    const target = acp.prefix?.[0] && fs.existsSync(acp.prefix[0]) ? acp.prefix[0] : acp.file;
-    let binarySha256: string | null = null;
-    try { binarySha256 = await hashFile(target); } catch { /* unavailable handled below */ }
-    const res = await probeAntigravityAcp(acp);
+    let target: string, binarySha256: string;
+    try { target = acpBinaryPath(acp); binarySha256 = await acpFingerprint(acp); }
+    catch { return { state: 'blocked', reason: ctx.binPath ? 'pinned ACP executable is unavailable' : 'ACP executable is unavailable' }; }
+    const res = await probeAntigravityAcp({ ...acp, file: target });
     if (!res.ok) return { state: res.state, binarySha256, reason: res.reason };
-    const cli = antigravityCliPath(ctx);
+    if (await acpFingerprint(acp).catch(() => null) !== binarySha256)
+      return { state: 'drifted', reason: 'ACP executable changed during probe' };
     return {
       state: 'verified',
       binarySha256,
       cliVersion: res.snapshot.cliVersion,
-      binary: ctx.installed?.find(binary => sameCliPath(binary.path, cli)) ?? {
+      binary: {
         path: target,
         version: res.snapshot.cliVersion,
         source: 'acp',
@@ -546,7 +686,28 @@ async function probe(ctx: ProbeContext): Promise<ProbeResult> {
  */
 async function observeUsage(ctx: ProbeContext): Promise<UsageSnapshot | undefined> {
   const state = path.join(ctx.home, 'helpers', 'antigravity');
-  try { if (JSON.parse(fs.readFileSync(path.join(state, 'acceptance.json'), 'utf8')).status !== 'passed') return; } catch { return; }
+  const acp = resolveAntigravityAcp(ctx.options, ctx.overrides, ctx.binPath);
+  if (acp) {
+    if (ctx.selected?.source !== 'acp' || !ctx.selectedFingerprint) {
+      ctx.onUsageError?.({ kind: 'acp:quota_source_unqualified', method: 'Status', at: new Date().toISOString() });
+      return;
+    }
+    try {
+      if (!sameCliPath(acpBinaryPath(acp), ctx.selected.path)) throw new Error('unqualified quota reader executable');
+      return await readAntigravityAcpQuota(acp, ctx.selectedFingerprint);
+    } catch (error) {
+      if (error instanceof UsageContractViolation) throw error;
+      ctx.onUsageError?.({ kind: 'acp:quota_unavailable', method: 'Status', at: new Date().toISOString() });
+      return;
+    }
+  }
+  let approved = false;
+  try { approved = JSON.parse(fs.readFileSync(path.join(state, 'acceptance.json'), 'utf8')).status === 'passed'; } catch { /* diagnostic below */ }
+  if (!approved) {
+    const transport = resolveAntigravityAcp(ctx.options, ctx.overrides, ctx.binPath) ? 'acp' : 'helper';
+    ctx.onUsageError?.({ kind: `${transport}:quota_source_unavailable`, method: 'Status', at: new Date().toISOString() });
+    return;
+  }
   const command = ctx.options.antigravity ?? resolveAntigravity();
   if (!command) return;
   // Timestamped when the read starts, so a slow reply never looks newer than what it measured.
@@ -564,6 +725,8 @@ async function observeUsage(ctx: ProbeContext): Promise<UsageSnapshot | undefine
 }
 
 export const antigravity: PlatformAdapter = {
+  groupModels: antigravityGroupModels,
+  toolsetUnavailable: (name, state) => name === 'project' && state?.bin_source !== 'acp' ? 'no_acp' : null,
   // Ceiling 2: the helper documentation verifies two simultaneous instances.
   capabilities: { id: 'antigravity', family: 'google', transport: 'helper', billing: 'sub', modes: ['advice'], supportsShellInEdit: false, hasWorkspaceReadTools: false,
     maxPromptChars: 200000, maxTimeoutMinutes: 60, defaultTimeoutMinutes: 15, quotaGroup: 'ag-google', defaultModel: null, maxConcurrent: 1, maxConcurrentCeiling: 2, short: 'ag' },
@@ -574,6 +737,13 @@ export const antigravity: PlatformAdapter = {
     const task = ({ fast: 'explain', code: 'coding', review: 'review', deep: 'complex', edit: 'coding' } as Record<string, string>)[taskOrIntent] ?? taskOrIntent;
     return fitAntigravityEffort(availableProfiles(home), task, nativeEffort).effort ?? nativeEffort;
   },
+  strictEffortRefusal(task, nativeEffort, home, store) {
+    if (typeof task !== 'string' || !JOB_TASKS.includes(task) || !JOB_EFFORTS.includes(nativeEffort)) return undefined;
+    const allowClaude = store.routeUsageExhausted('claude');
+    // Either maker could be eligible when direct Claude is exhausted. The worker still checks the live pools.
+    const profiles = availableProfiles(home).filter(p => vendor(p.family) === 'google' || (allowClaude && vendor(p.family) === 'anthropic'));
+    return fitAntigravityEffort(profiles, task, nativeEffort).fit;
+  },
   estimatedCost(model: string | null, effort: string | null, promptChars: number, options?: Json) {
     const task = String(options?.task ?? 'explain');
     const eff = effort ?? 'medium';
@@ -583,12 +753,15 @@ export const antigravity: PlatformAdapter = {
     return spec ? { expectedUsd: estimateExpectedCostUsd(spec, promptChars, eff), basis: 'weight' as const } : null;
   },
   probe,
-  binaries: ctx => versionedCopies([{ path: antigravityCliPath(ctx), source: 'helper install' }], file => ({ file })),
+  binaries: ctx => {
+    const acp = resolveAntigravityAcp(ctx.options, ctx.overrides, ctx.binPath);
+    return versionedCopies([{ path: acp?.file ?? antigravityCliPath(ctx), source: acp ? 'acp' : 'helper install' }],
+      file => acp && sameCliPath(file, acp.file) ? acp : { file });
+  },
   discover,
   discoverySummary: ctx => {
-    if (resolveAntigravityAcp(ctx.options, ctx.overrides)) {
-      const acpSummary = acpInventorySummary(ctx.home);
-      if (acpSummary) return acpSummary;
+    if (resolveAntigravityAcp(ctx.options, ctx.overrides, ctx.binPath)) {
+      return acpInventorySummary(ctx.home, ctx.selectedFingerprint) ?? 'Antigravity ACP catalog unavailable for the selected executable';
     }
     return antigravityInventorySummary(ctx.home);
   },
@@ -602,8 +775,8 @@ export const antigravity: PlatformAdapter = {
   validate(input) {  // modes and time limits are enforced by the store from capabilities
     // The guarded helper runs reasoning only: the model gets the prompt text and no tools.
     const task = input.task ?? 'explain';
-    if (!['explain', 'coding', 'complex', 'review'].includes(task)) fail('INVALID_INPUT', 400, 'task must be explain, coding, complex or review');
-    if (input.effort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(input.effort)) fail('INVALID_INPUT', 400, 'effort must be low, medium, high, xhigh or max');
+    if (!JOB_TASKS.includes(task)) fail('INVALID_INPUT', 400, 'task must be explain, coding, complex or review');
+    if (input.effort !== undefined && !JOB_EFFORTS.includes(input.effort)) fail('INVALID_INPUT', 400, 'effort must be low, medium, high, xhigh or max');
     const reason = optText(input.effort_reason, 'effort_reason', 240);
     if (reason && /[\x00-\x1f\x7f]/.test(reason)) fail('INVALID_INPUT', 400, 'effort_reason must be one line');
     const family = optText(input.model_family ?? input.family, 'model_family', 100);

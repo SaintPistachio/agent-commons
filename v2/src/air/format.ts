@@ -1,5 +1,6 @@
 /** AIR-T output: tx replies, error lines and one-line entity views for air_sync. Deterministic. */
 import { TASK_CODE } from './types.ts';
+import { sealedGroupResult } from '../group-review.ts';
 
 type Row = Record<string, any>;
 const BARE = /^[A-Za-z0-9._:\/@#~^-]+$/;  // the same set as the parser's
@@ -39,7 +40,7 @@ export function entityLine(kind: string, row: Row, names: Names, opts: { limit?:
     case 'discussion': {
       // A room adds its mode, round (used/limit), status and seats (name:route).
       const seats = row.room_mode ? (JSON.parse(row.seats ?? '[]') as Array<{ seat: string; route: string }>).map(s => `${s.seat}:${names.route?.(s.route) ?? s.route}`).join(',') : '';
-      const room = row.room_mode ? ` room=${row.room_mode} r=${row.round}/${row.max_rounds} rst=${row.room_status} seats=${seats}` : '';
+      const room = row.room_mode ? ` room=${row.room_mode} ${row.room_mode === 'whole' ? `w=${row.round}` : `r=${row.round}/${row.max_rounds}`} rst=${row.room_status} seats=${seats}` : '';
       return `G ${h('g', row.id)}${kv('t', h('t', row.task_id))}${kv('own', names.actor(row.owner))} st=${row.status}${room}${k('out', row.outcome)}${x} ${q(row.subject, L)}`;
     }
     case 'message': {
@@ -47,7 +48,9 @@ export function entityLine(kind: string, row: Row, names: Names, opts: { limit?:
       return `M ${h('m', row.id)}${kv('t', h('t', row.task_id))}${kv('g', h('g', row.discussion_id))}${kv('from', names.actor(row.sender_id))}${kv('to', to)} type=${row.type}${kv('re', h('m', row.reply_to))}${conf(row.confidence)}${x} ${q(row.body, L)}`;
     }
     case 'artifact': return `A ${h('a', row.id)}${kv('name', row.name)}${kv('kind', row.kind)} bytes=${row.bytes}${x}`;
-    case 'job': return `J ${h('j', row.id)}${kv('t', h('t', row.task_id))} route=${row.route} mode=${row.mode} st=${row.status}${kv('by', names.actor(row.created_by))}${kv('trig', row.trigger)}${kv('verdict', row.consult_verdict)}${k('err', row.error)}${x} ${q(row.prompt, 120)}`;
+    case 'job': {
+      return `J ${h('j', row.id)}${kv('t', h('t', row.task_id))} route=${row.route} mode=${row.mode} st=${row.status}${kv('by', names.actor(row.created_by))}${kv('trig', row.trigger)}${kv('verdict', sealedGroupResult(row.options) ? null : row.consult_verdict)}${k('err', row.error)}${x} ${q(row.prompt, 120)}`;
+    }
     default: return `? ${kind} ${row.id}`;
   }
 }
@@ -58,11 +61,11 @@ export function entityLine(kind: string, row: Row, names: Names, opts: { limit?:
  * unanswered messages addressed to you; review names the auto review a move to rev queued (or why it did not);
  * hint follows a second failed checkpoint in a row and names idle peers of another model family.
  */
-export function txReply(result: { op: string; seq: number; handles: Record<string, string>; unseen?: number; inbox?: number; review?: string; hint?: string; wake?: string; warnings?: string[] }, replayed = false): string {
+export function txReply(result: { op: string; seq: number; handles: Record<string, string>; project?: string; unseen?: number; inbox?: number; review?: string; hint?: string; wake?: string; warnings?: string[] }, replayed = false): string {
   const handles = Object.entries(result.handles).map(([k, v]) => `#${k}=${v}`).join(' ');
   const counts = result.unseen === undefined ? '' : ` unseen=${result.unseen} inbox=${result.inbox ?? 0}`;
   const notes = (result.review ? ` review=${result.review}` : '') + (result.hint ? ` hint=consult:${result.hint}` : '') + (result.wake ? ` wake=${result.wake}` : '');
-  return `@air1 ok op=${q(result.op)} seq=${result.seq}${replayed ? ' replay=1' : ''}${counts}${notes}`
+  return `@air1 ok op=${q(result.op)} seq=${result.seq}${result.project ? ` p=${result.project}` : ''}${replayed ? ' replay=1' : ''}${counts}${notes}`
     + (handles ? '\n' + handles : '') + (result.warnings ?? []).map(warning => `\n! edit_overlap ${q(warning)}`).join('');
 }
 

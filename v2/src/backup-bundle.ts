@@ -13,6 +13,7 @@ import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { fail } from './errors.ts';
 import { restoreDatabase } from './ops.ts';
+import { ISSUE_INBOX, ISSUE_INBOX_FILE, snapshotIssueInbox } from './issues.ts';
 import type { Json } from './store.ts';
 
 const MAGIC = Buffer.from('ACBAK1\0\0', 'ascii'); // 8 bytes
@@ -36,7 +37,8 @@ const FORBIDDEN_PATTERNS = [
 ];
 
 const HOME_STATE_DIRS = ['artifacts', 'helpers', 'automation'] as const;
-const HOME_STATE_FILES = ['backup-config.json', 'tools.json'] as const;
+const HOME_STATE_FILES = ['backup-config.json', 'tools.json', 'worker-policy.json', 'embeddings.json'] as const;
+const GEMINI_LEDGER = 'gemini-helper/usage.sqlite3';
 const HELPER_STATE_DIRS = ['evidence', 'billing-evidence', 'activation'] as const;
 const HELPER_STATE_FILES = ['account-costs.json', 'credit-observations.json', 'limit-evidence.json', 'limits-plan.json'] as const;
 
@@ -52,6 +54,7 @@ export interface BundleManifest {
   ac_schema: number;
   artifact_count: number;
   has_helper_ledger: boolean;
+  has_gemini_ledger?: true;
   recovery_key_id?: string;
   encrypted?: false;
   files: BundleFileEntry[];
@@ -66,6 +69,7 @@ export type BundleCreateOptions = BundleCredential & {
   home: string;
   outFile: string;
   helperRoot?: string;
+  geminiHelperRoot?: string;
   stagingParent?: string;
 };
 
@@ -89,7 +93,9 @@ export type BundleRestoreOptions = BundleCredential & {
   home: string;
   schemaVersion: number;
   helperRoot?: string;
+  geminiHelperRoot?: string;
   skipHelper?: boolean;
+  skipGeminiHelper?: boolean;
   stagingParent?: string;
 };
 
@@ -101,6 +107,7 @@ export interface BundleRestoreResult {
   queued: number;
   artifacts: number;
   helperRestored: boolean;
+  geminiRestored: boolean;
   manifest: BundleManifest;
 }
 
@@ -113,6 +120,7 @@ export interface BundleRestoreResult {
 export const KNOWN_TEST_CREDENTIAL_SHA256: ReadonlySet<string> = new Set([
   'f23831a9dae8f307e06b33fbeaf4284fd6a3b6d32937e68d6de5ac925af41460', // v2/test/host-audit.test.ts fakeGhToken
   '723d52e26bce28985493f7f873c46277d4d81b926a4d52e10344c413d361cc2d', // v2/test/ops.test.ts pk.txt RSA block
+  '15cf06fbb2f0450d10596720a16f8d694440a363e5fbf9d769c7df97c31b0482', // v2/test/antigravity-acp.test.ts synthetic GOOGLE_API_KEY
 ]);
 const PRIVATE_KEY_BLOCK_MAX = 4096;
 /** How far after a quoted header a matching END or a key body line still counts as part of a key. */
@@ -171,7 +179,7 @@ export function containsCredentialMaterial(text: string, known: ReadonlySet<stri
 }
 
 /** Payload databases that are compacted and then checked value by value instead of as raw bytes. */
-const STANDARD_DATABASES = new Set(['commons.sqlite', 'openai-helper/usage.sqlite3']);
+const STANDARD_DATABASES = new Set(['commons.sqlite', 'openai-helper/usage.sqlite3', GEMINI_LEDGER]);
 
 /** Largest per-table text a database scan holds at once; a bigger table fails closed. */
 const TABLE_SCAN_MAX_CHARS = 256 * 1024 * 1024;
@@ -373,10 +381,12 @@ function copyTreeFiltered(srcDir: string, dstDir: string, relBase: string): void
   fs.mkdirSync(dstDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (entry.isSymbolicLink()) fail('SECRET_PATH_FORBIDDEN', 400, `symlinks/junctions are forbidden in backup staging: ${rel}`);
+    // The local viewer session is machine-bound and is regenerated on the destination.
+    if (rel === 'automation/viewer-session.dpapi' && entry.isFile()) continue;
     assertSafeStagingPath(rel);
     const src = path.join(srcDir, entry.name);
     const dst = path.join(dstDir, entry.name);
-    if (entry.isSymbolicLink()) fail('SECRET_PATH_FORBIDDEN', 400, `symlinks/junctions are forbidden in backup staging: ${rel}`);
     if (entry.isDirectory()) copyTreeFiltered(src, dst, rel);
     // The helper takes byte-range locks that Windows will refuse to copy while held.
     else if (entry.isFile() && !TRANSIENT_HELPER_LOCKS.has(rel)) fs.copyFileSync(src, dst);
@@ -490,6 +500,10 @@ export async function createBackupBundle(options: BundleCreateOptions): Promise<
 
   const helperLocal = options.helperRoot ? path.join(path.resolve(options.helperRoot), '.local') : undefined;
   const helperUsage = helperLocal && path.join(helperLocal, 'usage.sqlite3');
+  const geminiUsage = options.geminiHelperRoot && path.resolve(options.geminiHelperRoot, '.local', 'usage.sqlite3');
+  if (geminiUsage && !fs.lstatSync(geminiUsage, { throwIfNoEntry: false })?.isFile()) {
+    fail('HELPER_LEDGER_MISSING', 404, 'Configured Gemini helper ledger is missing or is not a regular file');
+  }
   if (helperUsage && !fs.statSync(helperUsage, { throwIfNoEntry: false })?.isFile()) {
     fail('HELPER_LEDGER_MISSING', 404, `Configured API helper ledger is missing: ${helperUsage}`);
   }
@@ -500,6 +514,7 @@ export async function createBackupBundle(options: BundleCreateOptions): Promise<
   fs.mkdirSync(payloadDir, { recursive: true });
 
   try {
+    snapshotIssueInbox(home, payloadDir);
     const { userVersion } = await onlineSqliteCopy(path.join(home, 'commons.sqlite'), path.join(payloadDir, 'commons.sqlite'));
     if (userVersion < 1) fail('BACKUP_CORRUPT', 400, 'commons.sqlite has invalid schema version');
 
@@ -555,6 +570,7 @@ export async function createBackupBundle(options: BundleCreateOptions): Promise<
       }
     }
 
+    if (geminiUsage) await onlineSqliteCopy(geminiUsage, path.join(payloadDir, GEMINI_LEDGER));
     const relFiles = listFilesRecursive(payloadDir);
     if (options.standardArchive) checkStandardPayload(home, payloadDir, relFiles);
     const files: BundleFileEntry[] = relFiles.map(rel => {
@@ -573,6 +589,7 @@ export async function createBackupBundle(options: BundleCreateOptions): Promise<
       ac_schema: userVersion,
       artifact_count: artifactFiles.length,
       has_helper_ledger: Boolean(helperUsage),
+      ...(geminiUsage ? { has_gemini_ledger: true as const } : {}),
       ...(options.recoveryKey ? { recovery_key_id: recoveryKeyId(options.recoveryKey) } : {}),
       ...(options.standardArchive ? { encrypted: false as const } : {}),
       files,
@@ -602,6 +619,7 @@ export async function createBackupBundle(options: BundleCreateOptions): Promise<
       ac_schema: manifest.ac_schema,
       artifact_count: manifest.artifact_count,
       has_helper_ledger: manifest.has_helper_ledger,
+      ...(manifest.has_gemini_ledger ? { has_gemini_ledger: true } : {}),
       ...(manifest.recovery_key_id ? { recovery_key_id: manifest.recovery_key_id } : {}),
       encrypted: manifest.encrypted !== false,
       bytes: archive.length,
@@ -690,13 +708,16 @@ function extractAndValidateBundle(sourceFile: string, credential: BundleCredenti
   const actualFiles = listFilesRecursive(payloadDir);
   const helperFiles = ['usage.sqlite3', ...HELPER_STATE_FILES];
   const recognized = (relative: string) => relative === 'commons.sqlite'
+    || (manifest.has_gemini_ledger === true && relative === GEMINI_LEDGER)
     || HOME_STATE_FILES.some(name => relative === name)
     || HOME_STATE_DIRS.some(name => relative.startsWith(name + '/'))
+    || (relative.startsWith(ISSUE_INBOX + '/') && ISSUE_INBOX_FILE.test(relative.slice(ISSUE_INBOX.length + 1)))
     || (manifest.has_helper_ledger === true && (
       helperFiles.some(name => relative === 'openai-helper/' + name)
       || (!credential.standardArchive && HELPER_STATE_DIRS.some(name => relative.startsWith('openai-helper/' + name + '/')))
     ));
-  if (typeof manifest.has_helper_ledger !== 'boolean' || actualFiles.some(relative => !recognized(relative))) {
+  if (typeof manifest.has_helper_ledger !== 'boolean' || (manifest.has_gemini_ledger !== undefined && manifest.has_gemini_ledger !== true)
+    || actualFiles.some(relative => !recognized(relative))) {
     fail('BUNDLE_CORRUPT', 400, 'bundle contains unexpected recovery files or an invalid helper ledger flag');
   }
   if (actualFiles.length !== expectedMap.size) {
@@ -713,7 +734,8 @@ function extractAndValidateBundle(sourceFile: string, credential: BundleCredenti
     }
   }
 
-  for (const dbRel of ['commons.sqlite', ...(manifest.has_helper_ledger ? ['openai-helper/usage.sqlite3'] : [])]) {
+  for (const dbRel of ['commons.sqlite', ...(manifest.has_helper_ledger ? ['openai-helper/usage.sqlite3'] : []),
+    ...(manifest.has_gemini_ledger ? [GEMINI_LEDGER] : [])]) {
     const dbPath = path.join(payloadDir, dbRel);
     if (!fs.existsSync(dbPath)) fail('BUNDLE_CORRUPT', 400, `missing expected database in bundle: ${dbRel}`);
     const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -745,9 +767,14 @@ export function verifyBackupBundle(options: BundleCredential & { sourceFile: str
 export async function restoreBackupBundle(options: BundleRestoreOptions): Promise<BundleRestoreResult> {
   const home = path.resolve(options.home);
   const helperLocal = options.helperRoot ? path.join(path.resolve(options.helperRoot), '.local') : undefined;
+  const geminiLocal = options.geminiHelperRoot ? path.resolve(options.geminiHelperRoot, '.local') : undefined;
   const stageBase = path.resolve(options.stagingParent ?? defaultStagingParent());
   assertNotSyncedPath(home, 'home');
   if (helperLocal) assertNotSyncedPath(helperLocal, 'helperRoot');
+  if (geminiLocal) assertNotSyncedPath(geminiLocal, 'geminiHelperRoot');
+  if (geminiLocal && helperLocal && path.relative(helperLocal, geminiLocal) === '') {
+    fail('INVALID_INPUT', 400, 'OpenAI and Gemini ledgers require separate helper roots');
+  }
   assertNotSyncedPath(stageBase, 'stagingParent');
 
   const file = path.join(home, 'commons.sqlite');
@@ -820,8 +847,15 @@ export async function restoreBackupBundle(options: BundleRestoreOptions): Promis
     if (manifest.has_helper_ledger && !helperLocal && !options.skipHelper) {
       fail('HELPER_ROOT_REQUIRED', 400, 'The bundle includes a helper ledger. Select --helper-root DIR or explicitly use --skip-helper.');
     }
+    if (manifest.has_gemini_ledger && !geminiLocal && !options.skipGeminiHelper && !options.skipHelper) {
+      fail('GEMINI_HELPER_ROOT_REQUIRED', 400, 'The bundle includes a Gemini ledger. Select --gemini-helper-root DIR or explicitly use --skip-gemini-helper.');
+    }
     lock(home);
     if (helperLocal && manifest.has_helper_ledger) lock(helperLocal);
+    if (geminiLocal && manifest.has_gemini_ledger) {
+      assertDatabaseAbsent(path.join(geminiLocal, 'usage.sqlite3'));
+      lock(geminiLocal);
+    }
     // Stage beside each destination so atomic, no-replace links work even across drives.
     const homeStage = stageAt(path.dirname(home), 'ac-restore-home-');
     const restored = await restoreDatabase(path.join(payloadDir, 'commons.sqlite'), homeStage, options.schemaVersion);
@@ -842,9 +876,17 @@ export async function restoreBackupBundle(options: BundleRestoreOptions): Promis
       publish(usage, path.join(helperLocal, 'usage.sqlite3'));
       helperRestored = true;
     }
+    const geminiRestored = Boolean(geminiLocal && manifest.has_gemini_ledger);
+    if (geminiLocal && geminiRestored) {
+      const geminiStage = stageAt(geminiLocal, 'ac-restore-gemini-');
+      const ledger = path.join(geminiStage, 'usage.sqlite3');
+      await onlineSqliteCopy(path.join(payloadDir, GEMINI_LEDGER), ledger);
+      assertDatabaseAbsent(path.join(geminiLocal, 'usage.sqlite3'));
+      publish(ledger, path.join(geminiLocal, 'usage.sqlite3'));
+    }
     ensureDirectory(path.join(home, 'artifacts'));
     for (const relative of listFilesRecursive(payloadDir)) {
-      if (relative === 'commons.sqlite' || relative.startsWith('openai-helper/')) continue;
+      if (relative === 'commons.sqlite' || relative === GEMINI_LEDGER || relative.startsWith('openai-helper/')) continue;
       const staged = path.join(homeStage, relative);
       fs.mkdirSync(path.dirname(staged), { recursive: true });
       fs.copyFileSync(path.join(payloadDir, relative), staged);
@@ -855,7 +897,7 @@ export async function restoreBackupBundle(options: BundleRestoreOptions): Promis
     publish(restored.file, file);
     return {
       home, file, schema: restored.schema, running: restored.running, queued: restored.queued,
-      artifacts: manifest.artifact_count, helperRestored, manifest,
+      artifacts: manifest.artifact_count, helperRestored, geminiRestored, manifest,
     };
   } catch (error) {
     failed = true;

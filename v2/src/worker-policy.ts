@@ -81,7 +81,7 @@ export function workerPolicyFromConfig(config: LocalWorkerPolicyConfig): WorkerP
     if (route !== 'openai-api' && !allowed.has(route)) return 'WORKER_ROUTE_GATED';
     if (route === 'gemini-api') {
       if (mode === 'edit' || patchEdit) return 'WORKER_MODE_GATED';
-      return toolset === null ? null : 'WORKER_TOOLSET_GATED';
+      return toolset === null || toolset === 'project' ? null : 'WORKER_TOOLSET_GATED';
     }
     if (toolset !== null && toolset !== 'project' && !config.allowApprovedToolsets) return 'WORKER_TOOLSET_GATED';
     if (patchEdit && (mode !== 'edit' || toolset !== null)) return 'WORKER_MODE_GATED';

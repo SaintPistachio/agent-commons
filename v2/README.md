@@ -136,7 +136,7 @@ It does not invoke any model or spend API credit.
 
 ## Optional Windows maintenance
 
-Use `Bootstrap-AgentCommonsV2.ps1` for a fresh installation or to restore a backup into a new home. Preview with `-WhatIf`. System startup and maintenance tasks are opt-in through `-RegisterTasks`. Run `Register-AcAutomation.ps1 -WhatIf` with an explicit `-Only` selection to preview individual setup steps.
+Install the .NET 10 SDK to build the Windows worker supervisor during installation. Use `Bootstrap-AgentCommonsV2.ps1` for a fresh installation or to restore a backup into a new home. Preview with `-WhatIf`. System startup and maintenance tasks are opt-in through `-RegisterTasks`. Run `Register-AcAutomation.ps1 -WhatIf` with an explicit `-Only` selection to preview individual setup steps.
 
 Configure a dedicated `offDriveDestination` in the private home's `backup-config.json` before running `Backup-AcOffDrive.ps1` or `Test-AcRestore.ps1`. `Lock-AcData.ps1 -WhatIf` previews changes to the connection and backup directory permissions. For encrypted cloud backups, use `Set-AcBackupPassphrase.ps1` or `New-AcBackupRecoveryKey.ps1` to prepare the credential separately from the backup destination.
 

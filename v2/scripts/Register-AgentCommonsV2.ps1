@@ -11,6 +11,7 @@ output to <DataRoot>\logs\service.log. The service listens on 127.0.0.1:4727. Re
 [CmdletBinding(SupportsShouldProcess)]
 param(
   [switch]$Unregister,
+  [switch]$UpdateActionOnly,
   [string]$TaskName = 'AgentCommonsV2',
   [string]$DataRoot,
   [ValidateRange(1, 65535)][int]$Port = 4727
@@ -37,14 +38,27 @@ $app = Join-Path $home2 'current'
 if (-not (Test-Path (Join-Path $app 'v2\src\cli.ts'))) { throw "No installed v2 release at $app; run Install-AgentCommonsV2.ps1 first." }
 $node = (Get-Command node.exe).Source
 $logs = Join-Path $home2 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-$inner = "& '$node' --disable-warning=ExperimentalWarning '$app\v2\src\cli.ts' serve --home '$home2' --port $Port *>> '$logs\service.log'"
-
-$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless pwsh.exe -NoProfile -NonInteractive -Command `"$inner`"" -WorkingDirectory $app
+$launcher = Join-Path $home2 'automation\Start-AgentCommonsV2.ps1'
+$inner = "& '$($launcher.Replace("'", "''"))' -DataRoot '$($home2.Replace("'", "''"))' -Port $Port"
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless pwsh.exe -NoProfile -NonInteractive -EncodedCommand $encoded" -WorkingDirectory $home2
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 
 if ($PSCmdlet.ShouldProcess($TaskName, "Register logon task for $app")) {
+  [void][IO.Directory]::CreateDirectory((Split-Path $launcher -Parent))
+  $pendingLauncher = "$launcher.$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-AgentCommonsV2.ps1') -Destination $pendingLauncher
+    [IO.File]::Move($pendingLauncher, $launcher, $true)
+  } finally {
+    if ([IO.File]::Exists($pendingLauncher)) { [IO.File]::Delete($pendingLauncher) }
+  }
+  if ($UpdateActionOnly) {
+    Set-ScheduledTask -TaskName $TaskName -Action $action | Out-Null
+    return
+  }
   # A running instance keeps the port; stop it so the re-registered action is what serves.
   $cli = Join-Path $app 'v2\src\cli.ts'
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {

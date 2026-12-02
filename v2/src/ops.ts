@@ -61,6 +61,7 @@ export async function restoreDatabase(source: string, home: string, schemaVersio
     schema = Number((src.prepare('PRAGMA user_version').get() as Json).user_version);
     if (schema > schemaVersion) fail('SCHEMA_TOO_NEW', 400, `the backup has schema ${schema}; this release supports up to ${schemaVersion}`);
     if (schema < 1) fail('BACKUP_CORRUPT', 400, `${source} is not an Agent Commons database`);
+    if (schema < 3) fail('SCHEMA_TOO_OLD', 400, `the backup has schema ${schema}; restore requires schema 3 or later`);
     fs.mkdirSync(home, { recursive: true });
     await backup(src, staging);
   } catch (error) { cleanup(); throw error; }
@@ -71,7 +72,11 @@ export async function restoreDatabase(source: string, home: string, schemaVersio
     db.exec('PRAGMA journal_mode=DELETE');
     db.exec('BEGIN IMMEDIATE');
     const at = new Date().toISOString();
-    running = Number(db.prepare("UPDATE jobs SET status='needs_review', error='RESTORED_FROM_BACKUP: was running when the backup was taken; outcome unknown, never replayed', finished_at=coalesce(finished_at, ?) WHERE status='running'").run(at).changes);
+    running = Number(db.prepare(`UPDATE jobs SET status='needs_review',
+      error='RESTORED_FROM_BACKUP: was running when the backup was taken; outcome unknown, never replayed',
+      options=CASE WHEN pid IS NOT NULL AND json_extract(options,'$.patch_state.phase') IS NOT 'check'
+        THEN json_set(coalesce(options,'{}'),'$.startup_worker',json_object('state','unverified','prior_pid',pid,'at',?)) ELSE options END,
+      pid=NULL, finished_at=coalesce(finished_at, ?) WHERE status='running'`).run(at, at).changes);
     queued = Number(db.prepare("UPDATE jobs SET status='cancelled', error='RESTORED_FROM_BACKUP: was queued when the backup was taken; resubmit if still needed', finished_at=coalesce(finished_at, ?) WHERE status='queued'").run(at).changes);
     db.exec('COMMIT');
     if ((db.prepare('PRAGMA integrity_check').get() as Json).integrity_check !== 'ok') fail('RESTORE_FAILED', 500, `${staging} failed its integrity check after the restore`);
@@ -106,6 +111,8 @@ export function dropJob(store: Store, ref: string, force: boolean): string[] {
   const job = store.jobByRef(ref);
   if (!FINISHED.includes(job.status)) fail('JOB_NOT_FINISHED', 409, `job is ${job.status}`);
   if (job.mode !== 'edit' || !job.branch) fail('NOT_AN_EDIT_JOB', 400, 'only edit jobs have a worktree and branch');
+  if (job.options?.startup_worker?.state === 'unverified')
+    fail('WORKER_CLEANUP_UNVERIFIED', 409, 'verify the interrupted worker is gone, then settle the job before removing its worktree');
   const root = store.approvedProjectRoot(job.project_id);
   const git = worktreeGit;
   const lines: string[] = [];
@@ -123,7 +130,7 @@ export function dropJob(store: Store, ref: string, force: boolean): string[] {
 
 /**
  * Removes job folders of jobs that finished more than `olderThanDays` ago (their database rows stay), releases beyond
- * the newest `keepReleases` (never current's target), and the worktrees of such jobs when clean and merged (any, with
+ * the newest `keepReleases` (excluding active and recovery pointers), and the worktrees of such jobs when clean and merged (any, with
  * `force`). `dryRun` only reports. Unfinished jobs are never touched.
  */
 export function pruneHome(store: Store, home: string, options: { olderThanDays?: number; keepReleases?: number; dryRun?: boolean; force?: boolean } = {}): string[] {
@@ -132,20 +139,29 @@ export function pruneHome(store: Store, home: string, options: { olderThanDays?:
   const remove = (target: string, what: string) => { lines.push(`${dry ? 'would remove' : 'removed'} ${what} ${target}`); if (!dry) fs.rmSync(target, { recursive: true, force: true }); };
   const old = (job: Json | undefined) => !!job && FINISHED.includes(job.status) && !!job.finished_at && Date.parse(job.finished_at) < cutoff;
   const jobsDir = path.join(home, 'jobs');
-  if (fs.existsSync(jobsDir)) for (const id of fs.readdirSync(jobsDir)) if (old(store.jobRecord(id))) remove(path.join(jobsDir, id), 'job folder');
+  if (fs.existsSync(jobsDir)) for (const id of fs.readdirSync(jobsDir)) {
+    const job = store.jobRecord(id);
+    if (old(job) && job?.options?.startup_worker?.state !== 'unverified') remove(path.join(jobsDir, id), 'job folder');
+  }
   const appDir = path.join(home, 'app');
   if (fs.existsSync(appDir)) {
-    let currentTarget = '';
-    try { currentTarget = fs.realpathSync(path.join(home, 'current')).toLowerCase(); } catch { /* no current yet */ }
-    const releases = fs.readdirSync(appDir).filter(name => !name.endsWith('.staging')).map(name => path.join(appDir, name))
-      .filter(dir => fs.statSync(dir).isDirectory()).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    const others = releases.filter(dir => fs.realpathSync(dir).toLowerCase() !== currentTarget);
+    const protectedTargets = new Set<string>();
+    for (const pointer of ['current', 'current.previous', 'current.next']) {
+      try { protectedTargets.add(fs.realpathSync(path.join(home, pointer)).toLowerCase()); } catch { /* absent */ }
+    }
+    const releases = fs.readdirSync(appDir).filter(name => !/\.staging(?:-[a-f0-9]+)?$/i.test(name)).map(name => path.join(appDir, name))
+      .filter(dir => fs.lstatSync(dir).isDirectory()).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    const others = releases.filter(dir => !protectedTargets.has(fs.realpathSync(dir).toLowerCase()));
     for (const dir of others.slice(keep)) remove(dir, 'release');
   }
   const worktrees = path.join(home, 'worktrees');
   if (fs.existsSync(worktrees)) for (const id of fs.readdirSync(worktrees)) {
     const job = store.jobRecord(id);
     if (!old(job)) continue;
+    if (job?.options?.startup_worker?.state === 'unverified') {
+      lines.push(`kept worktree ${path.join(worktrees, id)}: worker cleanup unverified`);
+      continue;
+    }
     if (dry) { lines.push(`would drop job worktree ${path.join(worktrees, id)} (if clean and merged, or with --force)`); continue; }
     try { lines.push(...dropJob(store, id, options.force === true)); }
     catch (error) { lines.push(`kept worktree ${path.join(worktrees, id)}: ${(error as Error).message}`); }

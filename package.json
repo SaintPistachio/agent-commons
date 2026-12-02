@@ -11,10 +11,12 @@
     "test": "node --disable-warning=ExperimentalWarning --test v2/test/*.test.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "smol-toml": "1.9.1"
   },
   "overrides": {
-    "@hono/node-server": "2.1.6"
+    "@hono/node-server": "2.1.6",
+    "cross-spawn": "7.1.0"
   },
   "devDependencies": {
     "@types/node": "24.10.0",

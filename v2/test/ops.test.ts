@@ -14,7 +14,7 @@ import { startServer, releaseInfo, protectFixtureHome } from './fixtures/service
 import { Store, CommonsError, type Actor } from './fixtures/service.ts';
 import { Runner } from '../src/runner.ts';
 import { workerEnv, helperEnv } from '../src/adapters/shared.ts';
-import { registerAdapter, unregisterAdapter } from '../src/adapters/registry.ts';
+import { adapter, registerAdapter, unregisterAdapter } from '../src/adapters/registry.ts';
 import { cooldownUntil } from '../src/cooldown.ts';
 import { backupDatabase, restoreDatabase, dropJob, jobDiff, pruneHome, rotateLog } from '../src/ops.ts';
 import { SCHEMA_VERSION } from '../src/schema.ts';
@@ -120,14 +120,21 @@ test('1.2 job-diff, job-drop (refusing a dirty worktree without --force), prune 
   assert.equal(code(() => dropJob(f.store, running.id, true)), 'JOB_NOT_FINISHED');
   f.store.db.prepare("UPDATE jobs SET finished_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(advice.id);
   const app = path.join(f.home, 'app');
-  for (const [i, name] of ['c1', 'c2', 'c3', 'c4'].entries()) { fs.mkdirSync(path.join(app, name, 'v2'), { recursive: true }); const at = new Date(Date.now() - (10 - i) * 86400000); fs.utimesSync(path.join(app, name), at, at); }
+  for (const [i, name] of ['old', 'previous', 'next', 'c1', 'c2', 'c3', 'c4', 'c5.staging-ab12'].entries()) {
+    fs.mkdirSync(path.join(app, name, 'v2'), { recursive: true });
+    const at = new Date(Date.now() - (10 - i) * 86400000);
+    fs.utimesSync(path.join(app, name), at, at);
+  }
   fs.symlinkSync(path.join(app, 'c1'), path.join(f.home, 'current'), 'junction');
+  fs.symlinkSync(path.join(app, 'previous'), path.join(f.home, 'current.previous'), 'junction');
+  fs.symlinkSync(path.join(app, 'next'), path.join(f.home, 'current.next'), 'junction');
   const dry = pruneHome(f.store, f.home, { olderThanDays: 14, keepReleases: 2, dryRun: true });
   assert.ok(dry.some(l => l.includes('would remove') && l.includes(advice.id))); assert.ok(fs.existsSync(path.join(f.home, 'jobs', advice.id)), 'dry run removes nothing');
   pruneHome(f.store, f.home, { olderThanDays: 14, keepReleases: 2 });
   assert.ok(!fs.existsSync(path.join(f.home, 'jobs', advice.id)));
   assert.ok(f.store.jobRecord(advice.id), 'the job row stays');
-  assert.deepEqual(fs.readdirSync(app).sort(), ['c1', 'c3', 'c4'], 'current (c1) and the newest two stay');
+  assert.deepEqual(fs.readdirSync(app).sort(), ['c1', 'c3', 'c4', 'c5.staging-ab12', 'next', 'previous'],
+    'active and recovery targets, in-progress staging, and the newest two spare releases stay');
   assert.ok(fs.existsSync(path.join(f.home, 'jobs', running.id)), 'unfinished jobs are never pruned');
   fs.mkdirSync(path.join(f.home, 'logs'), { recursive: true });
   fs.writeFileSync(path.join(f.home, 'logs', 'service.log'), 'x'.repeat(2000));
@@ -316,9 +323,37 @@ test('restore copies a backup into a new home only, and never re-runs running or
   assert.ok(restored.authenticate(f.token), 'the apps\' tokens still work');
   restored.close();
   assert.equal(await restoreDatabase(file, path.join(f.base, 'other'), SCHEMA_VERSION - 1).catch(e => e.code), 'SCHEMA_TOO_NEW');
+  for (const schema of [1, 2]) {
+    const oldFile = path.join(f.base, `schema-${schema}.sqlite`);
+    const old = new DatabaseSync(oldFile);
+    old.exec(`PRAGMA user_version = ${schema}`);
+    old.close();
+    const target = path.join(f.base, `old-${schema}`);
+    await assert.rejects(restoreDatabase(oldFile, target, SCHEMA_VERSION), { code: 'SCHEMA_TOO_OLD' });
+    assert.equal(fs.existsSync(target), false);
+  }
   const junk = path.join(f.base, 'junk.sqlite'); fs.writeFileSync(junk, 'not a database');
   assert.ok(await restoreDatabase(junk, path.join(f.base, 'other2'), SCHEMA_VERSION).then(() => false, () => true), 'a non-database is refused');
   assert.equal(await restoreDatabase(path.join(f.base, 'missing.sqlite'), path.join(f.base, 'other3'), SCHEMA_VERSION).catch(e => e.code), 'NOT_FOUND');
+});
+
+test('CLI update recovery releases only the matching native lease and requires requalification', t => {
+  const { store } = fixture(t);
+  const cli = adapter('claude')!.capabilities;
+  store.recordProbe(cli, { state: 'verified' });
+  const started = store.beginCliUpdate(cli.id, '2.0.0', null, true)!;
+  assert.ok(started);
+  assert.throws(() => store.recoverCliUpdate(cli.id, '2020-01-01T00:00:00Z'), { code: 'CLI_UPDATE_LEASE_CHANGED' });
+  store.db.prepare("UPDATE platform_state SET sdk_last_update_result='running' WHERE adapter_id=?").run(cli.id);
+  assert.throws(() => store.recoverCliUpdate(cli.id, started), { code: 'CLI_UPDATE_LEASE_CHANGED' });
+  store.db.prepare('UPDATE platform_state SET sdk_last_update_result=NULL WHERE adapter_id=?').run(cli.id);
+  store.recoverCliUpdate(cli.id, started);
+  assert.equal(store.platformState(cli.id)?.probe_state, 'blocked');
+  assert.match(store.platformState(cli.id)?.last_update_result ?? '', /interrupted/);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM cli_update_events WHERE route=? AND started_at=?').get(cli.id, started)?.n, 1);
+  assert.throws(() => store.recoverCliUpdate(cli.id, started), { code: 'CLI_UPDATE_LEASE_CHANGED' });
+  store.recordProbe(cli, { state: 'verified' });
+  assert.equal(store.platformState(cli.id)?.probe_state, 'verified');
 });
 
 test('releaseInfo reads the installed release.json and is null for a checkout', t => {

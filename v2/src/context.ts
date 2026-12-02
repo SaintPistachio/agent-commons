@@ -6,8 +6,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { fail } from './errors.ts';
 import { jobGitEnvironment } from './git-environment.ts';
+
+const dataFence = (nonce: string, text: string) => `===DATA-${nonce}===\n${text}\n===END-DATA-${nonce}===`;
+export const DATA_FENCE_CHARS = dataFence('0'.repeat(32), '').length;
+
+/** A per-launch nonce prevents embedded delimiters from being interpreted as the outer fence. */
+export function fenceUntrustedData(text: string, stableNonce?: string): string {
+  if (stableNonce && /^[a-f0-9]{32}$/.test(stableNonce) && !text.includes(stableNonce)) return dataFence(stableNonce, text);
+  let nonce: string;
+  do { nonce = randomBytes(16).toString('hex'); } while (text.includes(nonce));
+  return dataFence(nonce, text);
+}
 
 export interface ContextSources {
   root: string;
@@ -23,6 +35,24 @@ export interface ContextSources {
   recall?(query: string): string | undefined;
   /** Bounded, staleness-verified Graphify relationships for a symbol or topic. */
   graph?(query: string): string | undefined;
+}
+
+export interface ContextCoverage {
+  ref: string;
+  lines?: string;
+  state: 'included' | 'omitted' | 'clipped';
+  reason?: string;
+  start: number;
+  end: number;
+}
+
+export function storedContextCoverage(entries: ContextCoverage[], bytes: number) {
+  return entries.map(({ ref, lines, state, reason, start, end }) => {
+    if (state === 'omitted') return { ref, lines, state, reason };
+    if (start >= bytes || end > bytes)
+      return { ref, lines, state: start >= bytes ? 'omitted' : 'clipped', reason: 'Stored context size limit' };
+    return { ref, lines, state, reason };
+  });
 }
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -219,8 +249,9 @@ function diff(ref: string, range: string, root: string, deny: string[]): string 
  * Resolves every ref, in order, into "@ctx <ref> ... @ctx end" blocks. Throws CommonsError (CTX_*) on the first bad
  * ref, including any block whose text looks like it holds a credential (CTX_SECRET).
  */
-export function buildContext(refs: string[], sources: ContextSources): string {
+export function buildContext(refs: string[], sources: ContextSources, coverage?: ContextCoverage[], offset = 0): string {
   const deny = sources.deny ?? [];
+  let start = offset;
   return refs.map(ref => {
     const m = /^(file|grep|job|art|task|diff|recall|graph):(.+)$/.exec(ref);
     if (!m) return fail('CTX_BAD_REF', 400, `${ref}: use file:, grep:, job:, art:, task:, diff:, recall: or graph:`);
@@ -254,6 +285,13 @@ export function buildContext(refs: string[], sources: ContextSources): string {
       resolved = block(ref, body, lines);
     } else resolved = block(ref, sources.task(value) ?? fail('CTX_NOT_FOUND', 404, `${ref}: no such task in this project`));
     checkSecrets(ref, resolved);
+    if (coverage) {
+      const header = resolved.slice(5 + ref.length, resolved.indexOf('\n'));
+      const lines = /^ lines=([0-9,-]+) chars=/.exec(header)?.[1];
+      const end = start + Buffer.byteLength(resolved);
+      coverage.push({ ref, lines, state: 'included', start, end });
+      start = end + 1;
+    }
     return resolved;
   }).join('\n');
 }

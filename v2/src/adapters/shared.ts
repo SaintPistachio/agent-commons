@@ -1,5 +1,6 @@
 /** Process helpers shared by the adapters. */
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { spawnLocalWorker, stopSupervisedWorker } from '../worker-supervisor.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -67,16 +68,18 @@ export function shouldStripEnv(key: string, value: string | undefined): boolean 
   return false;
 }
 
-function cleanEnv(base: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
+function cleanEnv(exclude?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
   if (process.platform === 'win32') env.NoDefaultCurrentDirectoryInExePath = '1';
-  for (const [key, value] of Object.entries(process.env)) if (!shouldStripEnv(key, value)) env[key] = value;
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase() !== exclude && !shouldStripEnv(key, value)) env[key] = value;
+  }
   return env;
 }
 
 /** The service's environment without API credentials, plus AGENT_COMMONS_JOB_ID. */
 export function workerEnv(jobId: string): NodeJS.ProcessEnv {
-  return cleanEnv({ AGENT_COMMONS_JOB_ID: jobId });
+  return { ...cleanEnv('AGENT_COMMONS_JOB_ID'), AGENT_COMMONS_JOB_ID: jobId };
 }
 
 /** The helper reads its own protected credential files; nothing from this service's environment is added. */
@@ -108,6 +111,10 @@ export function killTree(pid: number): void {
   } catch { /* already gone */ }
 }
 
+export function stopChild(child: ChildProcess): void {
+  if (!stopSupervisedWorker(child) && child.pid) killTree(child.pid);
+}
+
 /** Opens a job's stdout/stderr files; if the second open fails, the first is closed. */
 export function openOutputs(dir: string): [number, number] {
   const stdout = fs.openSync(path.join(dir, 'stdout.json'), 'w');
@@ -120,26 +127,32 @@ export function openOutputs(dir: string): [number, number] {
  * the prompt on stdin, enforce the timeout, and hand the exit to `complete`.
  */
 export function launchCli(job: Json, ctx: RunContext, command: RouteCommand | undefined, args: (cwd: string) => string[],
-  complete: (cwd: string, code: number | null, reason?: string) => void): void {
+  complete: (cwd: string, code: number | null, reason?: string) => void,
+  diagnostics?: { env: NodeJS.ProcessEnv; observeStderr: (bytes: Buffer) => void }): void {
   let cwd: string;
   try { cwd = ctx.prepareWorkdir(); }
   catch (error) { return ctx.finish('failed', { error: 'WORKDIR_FAILED: ' + String((error as Error).message).slice(0, 500) }); }
   if (!command) return ctx.finish('failed', { error: 'ROUTE_EXECUTABLE_NOT_FOUND' });
   const argv = args(cwd);
-  const env = workerEnv(job.id);
+  const env = { ...workerEnv(job.id), ...diagnostics?.env };
   // A tool set's MCP server (Blender: a Python process) can take longer to start than Claude's default MCP wait.
   if (job.options?.toolset && !env.MCP_TIMEOUT) env.MCP_TIMEOUT = '60000';
   const [stdout, stderr] = openOutputs(ctx.dir);
   let child: ChildProcess;
   try {
-    child = spawn(command.file, argv, { cwd, env, stdio: ['pipe', stdout, stderr], windowsHide: true, detached: process.platform !== 'win32' });
+    child = spawnLocalWorker(command.file, argv, { cwd, env, stdio: ['pipe', stdout, diagnostics ? 'pipe' : stderr], windowsHide: true, detached: process.platform !== 'win32' });
   } catch (error) {
     fs.closeSync(stdout); fs.closeSync(stderr);
     return ctx.finish('failed', { error: 'SPAWN_FAILED: ' + String((error as Error).message).slice(0, 300) });
   }
+  if (diagnostics) {
+    child.stderr!.on('data', diagnostics.observeStderr);
+    child.stderr!.on('error', () => {});
+  }
   // The prompt goes over stdin: no shell quoting and no command-line length limit.
+  ctx.markPhase?.('worker_handoff_at');
   child.stdin!.on('error', () => {}); child.stdin!.end(job.prompt);
-  const timer = setTimeout(() => { const a = ctx.active(); if (a && !a.reason) { a.reason = 'TIMEOUT'; if (child.pid) killTree(child.pid); } }, job.timeout_ms);
+  const timer = setTimeout(() => { const a = ctx.active(); if (a && !a.reason) { a.reason = 'TIMEOUT'; stopChild(child); } }, job.timeout_ms);
   const active: Active = { child, timer };
   ctx.track(active);
   ctx.store.updateJob(job.id, { pid: child.pid ?? null });
@@ -257,8 +270,16 @@ export function editDiff(cwd: string, base: string, gitDir?: string | null, patc
 }
 
 /** Model and token counts from a helper's JSON reply, when it reports them (absent or malformed fields stay null). */
-export function replyUsage(reply: Json): { reported_model: string | null; tokens_in: number | null; tokens_out: number | null } {
+export function replyUsage(reply: Json) {
   const model = [reply.reported_model, reply.model].find(v => typeof v === 'string' && v.length <= 200) ?? null;
   const count = (v: unknown) => Number.isInteger(v) && (v as number) >= 0 ? v as number : null;
-  return { reported_model: model as string | null, tokens_in: count(reply.usage?.input_tokens), tokens_out: count(reply.usage?.output_tokens) };
+  const tokensIn = count(reply.usage?.input_tokens);
+  const cached = count(reply.usage?.input_tokens_details?.cached_tokens ?? reply.usage?.cached_input_tokens);
+  const cacheWrite = count(reply.usage?.input_tokens_details?.cache_write_tokens ?? reply.usage?.cache_write_input_tokens);
+  const output = count(reply.usage?.output_tokens);
+  const reasoning = count(reply.usage?.output_tokens_details?.reasoning_tokens ?? reply.usage?.reasoning_tokens);
+  return { reported_model: model as string | null, tokens_in: tokensIn, tokens_out: output,
+    usage_detail: { cached_input: cached, cache_write_input: cacheWrite,
+      uncached_input: tokensIn != null && cached != null && cached <= tokensIn ? tokensIn - cached : null,
+      reasoning, output_excluding_reasoning: output != null && reasoning != null && reasoning <= output ? output - reasoning : null } };
 }

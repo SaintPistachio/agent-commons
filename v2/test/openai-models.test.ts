@@ -365,7 +365,7 @@ test('Prober registers and re-seeds in the same run without invoking the helper'
     openaiHelper: { file: process.execPath, prefix: [path.join(f.root, 'must-not-run.py')], cwd: f.root },
   }, { adapters: ['openai-api'], schedule: false, openaiFetch: f.fetch });
   await prober.discover('openai-api');
-  assert.equal(store.modelDiscoveryState('openai-api')?.error, null);
+  assert.match(store.modelDiscoveryState('openai-api')?.error, /HTTP 404.*policy\.json/);
   assert.equal(store.routeModels('openai-api').find(row => row.model === 'gpt-6.2-sol')?.state, 'verified');
   assert.equal((db.prepare(`SELECT native_model FROM platform_profiles
     WHERE adapter_id='openai-api' AND intent='code' AND eff='med'`).get() as { native_model: string }).native_model, 'gpt-6.2-sol');

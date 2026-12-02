@@ -25,7 +25,7 @@ function fixture(t: any) {
   const tx = (packet: string) => call('air_tx', { project_id: 'p1', packet, operation_id: randomUUID() });
   const code = (packet: string) => { try { tx(packet); } catch (error) { return (error as CommonsError).code; } throw new Error('expected a failure'); };
   const task = tx('@air1\n#0 tnew "Probe quarantine policy"').handles['0'].split('@')[0];
-  const open = (extra = '') => tx(`@air1\n#0 ropen subj="drift policy" t=${task} seats=ag:high:arch,codex:med:critic ${extra} "agree on quarantine after a CLI self-update"`).handles['0'] as string;
+  const open = (extra = 'mode=parallel') => tx(`@air1\n#0 ropen subj="drift policy" t=${task} seats=ag:high:arch,codex:med:critic ${extra} "agree on quarantine after a CLI self-update"`).handles['0'] as string;
   const step = (room: string, extra = '') => tx(`@air1\n#0 rstep g=${room} ${extra} "independent review"`);
   const jobsOf = (reply: string) => /\(([^)]*)\)/.exec(reply)![1].split(/[,;]/).filter(s => /^j\d+$/.test(s));
   const finish = (job: string, verdict: string | null, status = 'completed') => store.updateJob(store.jobByRef(job).id,
@@ -54,11 +54,54 @@ test('ropen opens a room with seats and a round limit, and checks them', t => {
   assert.equal(bad('codex'), 'ROOM_SEATS', 'at least two seats');
   assert.equal(bad('claude,codex,ag,claude::b,codex::c'), 'ROOM_SEATS', 'at most four');
   assert.equal(bad('nowhere,codex'), 'ROUTE_UNAVAILABLE');
-  assert.equal(bad('api,codex'), 'ROOM_SEAT_PAID', 'subscription seats only');
+  assert.equal(bad('api,codex', 'mode=parallel'), 'ROOM_SEAT_PAID', 'legacy seats use subscriptions');
   assert.equal(bad('codex,codex'), 'ROOM_SEATS', 'seat names must differ');
   assert.equal(bad('codex::a,claude::b', 'max_r=6'), 'INVALID_INPUT');
   assert.equal(bad('codex::a,claude::b', 'mode=chaos'), 'INVALID_INPUT');
   assert.equal(bad('codex:extreme:a,claude::b'), 'INVALID_INPUT', 'eff is min low med high max');
+});
+
+test('an unregistered workspace can open and run a separate one-off review room', t => {
+  const f = fixture(t);
+  const caller = path.join(f.store.home, '..', 'unregistered');
+  fs.mkdirSync(caller);
+  const sync = () => f.call('air_sync', { root: caller, advance_cursor: false });
+  assert.throws(sync, { code: 'PROJECT_NOT_FOUND', message: /p=new-advice/ });
+
+  const input = { operation_id: randomUUID(), packet: '@air1 p=new-advice\n#0 ropen subj="Website review" mode=parallel seats=ag,codex "Review the supplied public site observations"' };
+  const first = f.call('air_tx', input);
+  const replay = f.call('air_tx', input);
+  assert.match(first.air, new RegExp(` p=${first.project} `));
+  assert.match(replay.air, / replay=1 /);
+  assert.equal(replay.project, first.project);
+  assert.deepEqual(replay.handles, first.handles);
+  assert.notEqual(f.call('air_tx', { ...input, operation_id: randomUUID() }).project, first.project);
+  assert.throws(sync, { code: 'PROJECT_NOT_FOUND' });
+
+  const send = (node: string) => f.call('air_tx', { project_id: first.project, packet: `@air1\n#0 ${node}`, operation_id: randomUUID() });
+  const room = first.handles['0'];
+  const evidence = send('art name=observations "The site navigation is visible on mobile."').handles['0'];
+  const jobs = f.jobsOf(send(`rstep g=${room} ctx=art:${evidence} "Give two prioritized findings"`).handles['0']);
+  assert.equal(jobs.length, 2);
+  const job = f.store.jobByRef(jobs[0]);
+  assert.deepEqual(job.options.ctx, [`art:${evidence}`]);
+  assert.throws(() => f.store.approvedProjectRoot(job.project_id), { code: 'PROJECT_ROOT_REQUIRED' });
+  const workdir = f.store.workerProjectRoot(job);
+  const home = fs.realpathSync(f.store.home);
+  assert.equal(path.dirname(workdir), path.join(path.dirname(home), 'home-worktrees', 'one-off-reviews'));
+  assert.ok(path.relative(home, workdir).startsWith(`..${path.sep}`));
+  assert.deepEqual(fs.readdirSync(workdir), []);
+  assert.throws(() => send('job mode=edit "Edit the site"'), { code: 'ONE_OFF_ADVICE_ONLY' });
+  assert.throws(() => send('job tools=project "Launch tools"'), { code: 'ONE_OFF_ADVICE_ONLY' });
+  assert.throws(() => send('job route=api "Use the API allowance"'), { code: 'ONE_OFF_PAID_ROUTE' });
+  assert.throws(() => send('job route=claude "Read the evidence"'), { code: 'ONE_OFF_ROUTE_UNCONFINED' });
+  assert.throws(() => send('job cost=paid "Consider a paid route"'), { code: 'ONE_OFF_PAID_ROUTE' });
+  assert.throws(() => send('job ctx=file:private.txt "Read the site files"'), { code: 'CTX_NOT_ALLOWED' });
+  assert.throws(() => f.call('job_submit', { project_id: first.project, cwd: caller, prompt: 'Use the caller folder', operation_id: randomUUID() }), { code: 'ONE_OFF_ADVICE_ONLY' });
+  assert.throws(() => f.call('air_tx', { project_id: 'p1', ...input, operation_id: randomUUID() }), { code: 'PROJECT_MISMATCH' });
+  fs.rmdirSync(workdir);
+  fs.writeFileSync(workdir, 'not a worker directory');
+  assert.throws(() => f.store.workerProjectRoot(job), { code: 'PROJECT_ROOT_CHANGED' });
 });
 
 test('a parallel round wakes every seat with the question, the transcript and the task as context', t => {

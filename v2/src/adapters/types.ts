@@ -10,6 +10,8 @@ import type { preflightPatchCheck, runPatchCheck } from '../patch-check.ts';
 /** How to start a route's CLI. `prefix` lets tests run a fake CLI through node. */
 export interface RouteCommand { file: string; prefix?: string[]; cwd?: string }
 export interface RunnerOptions {
+  /** Opt-in in-process group benchmark. Production service startup leaves this off. */
+  experimentalGroupPrompt?: import('../group-review.ts').GroupPromptExperiment;
   claude?: RouteCommand;
   codex?: RouteCommand;
   /** The original central OpenAI helper (`python run.py`); it alone admits and accounts for API spending.
@@ -21,10 +23,14 @@ export interface RunnerOptions {
   antigravity?: RouteCommand;
   /** Test seam for Antigravity ACP stdio server injection. */
   antigravityAcp?: RouteCommand;
+  /** Shared service probe after a pre-submission executable change. */
+  reprobeAntigravity?: () => Promise<void>;
   routeLimits?: Record<string, number>;
   /** Jobs running at once across all routes when the operator set no global limit (default 3). An operator's `limits` setting wins. */
   globalLimit?: number;
   tickMs?: number;
+  /** Baseline benchmark seam. The periodic fallback always stays active. */
+  eventDrivenWake?: boolean;
   /** Injected only by in-process fixtures. Production checks use the local container runner. */
   patchCheck?: { preflight: typeof preflightPatchCheck; run: typeof runPatchCheck };
 }
@@ -42,6 +48,8 @@ export interface AdapterCapabilities {
   automaticRepair?: boolean;
   /** Advice jobs can inspect repository files directly without ctx= (read-only tools or sandbox). */
   hasWorkspaceReadTools?: boolean;
+  /** False when native tools cannot enforce the workspace restrictions of one-off rooms. */
+  oneOffAdvice?: false;
   maxPromptChars: number;
   maxTimeoutMinutes: number;
   defaultTimeoutMinutes: number;
@@ -114,12 +122,19 @@ export interface ConsumptionRun extends Consumption {
 }
 
 /** What the runner gives an adapter to run one job. Every method acts on that job. */
+export type DispatchPhase =
+  | 'worker_started_at' | 'worker_handoff_at' | 'session_ready_at'
+  | 'quota_lookup_started_at' | 'quota_lookup_finished_at'
+  | 'provider_request_at' | 'first_output_at' | 'provider_reply_at';
+
 export interface RunContext {
   readonly store: Store;
   readonly home: string;
   readonly options: RunnerOptions;
   /** The job's folder under <home>/jobs (already created). */
   readonly dir: string;
+  /** Records the first locally observed timestamp of a phase. */
+  markPhase?(phase: DispatchPhase): void;
   /** Records observations from a parsed reply, records the outcome, and forgets the process. */
   finish(status: string, fields?: Json, reply?: Json): void;
   /** Latest observations; expired observations have unknown remaining allowance. */
@@ -184,6 +199,7 @@ export interface ModelChoiceRequest {
   eff: Eff;
   model: string | null;
   effort: string | null;
+  allowFallback?: boolean;
   explicitModel: boolean;
   explicitEffort: boolean;
   tracksLatest: boolean;
@@ -197,6 +213,8 @@ export interface ModelChoiceRequest {
 export interface ModelSourceFallback {
   state: 'fallback';
   reason: string;
+  requested?: { model: string | null; effort: string | null };
+  used?: { model: string | null; effort: string | null };
 }
 export type ModelChoice = { model: string | null; effort: string; source: string | ModelSourceFallback; error?: never } |
   { error: string; model?: never; effort?: never; source?: never };
@@ -204,7 +222,11 @@ export type ModelChoice = { model: string | null; effort: string; source: string
  * A metadata snapshot. Complete sources may retire missing entries after two successful snapshots.
  * An explicit empty list means no source was completely enumerated (for example an optional catalog was absent).
  */
-export type ModelDiscoveries = ModelDiscovery[] & { completeSources?: string[] };
+export type ModelDiscoveries = ModelDiscovery[] & {
+  completeSources?: string[];
+  /** A usable snapshot with an incomplete source. Retain missing entries and retry sooner. */
+  warning?: string;
+};
 
 export interface CliBinary { path: string; version: string; source: string }
 export interface CliUpstream { stable?: string; latest?: string; source: string }
@@ -265,6 +287,7 @@ export interface ProbeContext {
   readonly cliVersion?: string | null;
   /** The verified selected CLI binary from platform_state, when available. */
   readonly selected?: CliBinary;
+  readonly selectedFingerprint?: string | null;
   /** Latest known usage windows for this route, when available. */
   readonly usage?: UsageWindow[];
   /** Optional diagnostic sink when a metadata usage read fails cleanly without a snapshot. */
@@ -334,6 +357,10 @@ export interface RouteValidationContext {
 }
 
 export interface PlatformAdapter {
+  /** A recorded adapter state can make an otherwise supported tool set ineligible for auto routing. */
+  toolsetUnavailable?(name: string, state: Json | null | undefined): string | null;
+  /** Native model choices for group review when the adapter routes distinct quota pools. */
+  groupModels?(store: RunContext['store'], home: string, ordinaryEffort?: string): Array<{ model: string; effort?: string; task?: string; maker?: string; quotaFallback?: boolean }>;
   readonly capabilities: AdapterCapabilities;
   /** Seed rows for platform_profiles; only an exact declared replaces model/effort pair may be upgraded. */
   readonly profiles: ProfileSeed[];
@@ -356,9 +383,12 @@ export interface PlatformAdapter {
   selectModel?(request: ModelChoiceRequest, cliVersion: string | null): ModelChoice;
   /** Effective native effort after adapter-specific fitting/clamping, when constrained. */
   effectiveEffort?(taskOrIntent: string, nativeEffort: string, home?: string): string | null;
+  /** A locally provable effort mismatch for an unpinned model when repair is off. */
+  strictEffortRefusal?(task: unknown, nativeEffort: string, home: string,
+    store: Pick<RunContext['store'], 'routeUsageExhausted'>): { reason: string; used: string } | undefined;
   /** Estimated USD cost for routing tie-breaking and dry-run planning (read-only). */
   estimatedCost?(model: string | null, effort: string | null, promptChars: number, options?: Json): {
-    expectedUsd: number; worstCaseUsd?: number; basis: 'pricing' | 'weight';
+    expectedUsd: number; worstCaseUsd?: number; basis: 'pricing' | 'weight'; outputTokenLimit?: number;
   } | null;
   /** Pre-flight budget check after prompt and context sizes are known; throws CommonsError when over cap. */
   checkBudget?(ctx: { model: string | null; effort: string | null; promptChars: number; options: Json; input: Json; home?: string }): void;
@@ -367,6 +397,9 @@ export interface PlatformAdapter {
   /** Persisted, read-only inventory summary for the route's status line, including refresh failures. */
   discoverySummary?(ctx: ProbeContext): string;
   /** Active routable model IDs from the adapter's authoritative local registry, if any (read-only). */
+  canSubstituteModel?(model: string): boolean;
+  /** Model-specific reasoning levels addressable by this adapter. Undefined means undocumented. */
+  supportedEfforts?(model: string, home: string): readonly string[] | undefined;
   activeModels?(ctx: { home: string; options?: RunnerOptions }): Iterable<string>;
   /**
    * Route-specific job_submit rules, after the store's general checks (route known, mode advice/edit, project root,

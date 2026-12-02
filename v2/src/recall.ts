@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { cosineSimilarity, decodeVector } from './embeddings.ts';
+import { sealedGroupResult } from './group-review.ts';
 
 type Row = Record<string, unknown>;
 
@@ -97,6 +98,7 @@ function refValue(value: unknown): unknown {
 /** Use the same field projection on live writes and on schema backfill. */
 export function indexMemoryRow(db: DatabaseSync, kind: string, row: Row, handle: string, skipDelete = false): void {
   if (!isKind(kind)) return;
+  if (kind === 'job' && sealedGroupResult(row.options)) return;
   let contextRefs: unknown;
   if (kind === 'job' && typeof row.options === 'string') {
     try { contextRefs = JSON.parse(row.options)?.ctx; } catch { /* legacy options */ }
@@ -239,11 +241,11 @@ export function recallProjectMemory(db: DatabaseSync, options: {
     const { table, seq, task } = entities[kind];
     const extra = kind === 'decision' ? `, confidence, ${activeDecisionsSql()} AS active`
       : kind === 'checkpoint' ? ', confidence, failed'
-      : kind === 'job' ? ', consult_verdict'
+      : kind === 'job' ? ', consult_verdict, options'
       : kind === 'task' ? ', status' : '';
     const row = db.prepare(`SELECT ${seq} AS seq, ${task} AS task_id${extra}
       FROM ${table} WHERE project_id = ? AND id = ?`).get(projectId, id);
-    const candidate = row
+    const candidate = row && !(kind === 'job' && sealedGroupResult(row.options))
       ? { kind, id, seq: Number(row.seq), taskId: row.task_id == null ? null : String(row.task_id), row }
       : null;
     cache.set(k, candidate);

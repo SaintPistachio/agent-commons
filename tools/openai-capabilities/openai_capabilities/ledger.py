@@ -122,6 +122,36 @@ class Ledger:
         with self._db() as db:
             return self._setting(db, "funding", {})
 
+    def ac_billing(self):
+        with self._db() as db:
+            return self._ac_billing(db)
+
+    def _ac_billing(self, db):
+        config = self._setting(db, "ac_provider_cutoff")
+        if config is None:
+            return None
+        scope = [self.policy.get("organization_id"), self.policy.get("project_id")]
+        blocker = ("billing_target_changed" if config["scope"] != scope else
+                   "execution_disabled" if not self._setting(db, "enabled", False) else config.get("refusal"))
+        return {"mode": "provider-cutoff", "blocker": blocker}
+
+    def configure_ac_billing(self, enabled):
+        with self._db(True) as db:
+            if enabled:
+                scope = [self.policy.get("organization_id"), self.policy.get("project_id")]
+                if not all(scope):
+                    raise PolicyError("billing_target_missing", "A designated OpenAI organization and project are required")
+                self._save(db, "ac_provider_cutoff", {"scope": scope})
+            else:
+                db.execute("DELETE FROM settings WHERE key='ac_provider_cutoff'")
+            return self._ac_billing(db)
+
+    def require_ac_billing(self, db=None):
+        state = self.ac_billing() if db is None else self._ac_billing(db)
+        if state is None or state["blocker"]:
+            raise PolicyError((state or {}).get("blocker") or "ac_billing_disabled",
+                              "AC provider-cutoff billing is paused; check this account before re-enabling")
+
     def refresh_funding(self, snapshot: dict):
         validate_funding(snapshot, self.policy)
         with self._db(True) as db:
@@ -161,6 +191,8 @@ class Ledger:
         closed = []
         for row in db.execute("SELECT * FROM jobs WHERE actual_microusd IS NULL AND async_job=0").fetchall():
             job = self._job(row)
+            if (job["request_meta"] or {}).get("billing_mode") == "provider-cutoff":
+                continue  # AC provider-cutoff holds require their own outcome evidence.
             if job["status"] != "uncertain" and job["status"] not in ACTIVE_SYNC_STATES:
                 continue
             if isinstance(job["api_id"], str) and job["api_id"].startswith("resp_"):
@@ -770,27 +802,30 @@ class Ledger:
         return False
 
     def _check_reservation(self, db, request, amount_microusd, *, async_job=False, identity_requests=None,
-                           now=None):
+                           now=None, provider_cutoff=False):
         if isinstance(amount_microusd, bool) or not isinstance(amount_microusd, int) or amount_microusd <= 0:
             raise PolicyError("invalid_reservation", "Reservation must be positive integer micro-USD")
         now = now or datetime.now(timezone.utc)
         if not self._setting(db, "enabled", False):
             raise PolicyError("execution_disabled", "New API submissions are disabled")
         funding = self._setting(db, "funding", {})
-        validate_funding(funding, self.policy, now, allow_platform_stale=True)
-        mode = self.spending_mode()
-        if mode == 'prepaid-available' and funding.get('funding_policy') != 'existing_prepaid_only':
-            raise PolicyError('funding_policy_invalid', 'Prepaid-available mode requires existing prepaid funding')
+        if provider_cutoff:
+            self.require_ac_billing(db)
+        else:
+            validate_funding(funding, self.policy, now, allow_platform_stale=True)
+            if self.spending_mode() == 'prepaid-available' and funding.get('funding_policy') != 'existing_prepaid_only':
+                raise PolicyError('funding_policy_invalid', 'Prepaid-available mode requires existing prepaid funding')
         # Funding must cover the entire bounded workflow, not just admission time.
         required_deadline = now + self.execution_horizon(request, async_job=async_job)
         deadline = timestamp(request["deadline"], "deadline") if "deadline" in request else required_deadline
         if deadline < required_deadline:
             raise PolicyError("deadline_too_short", "Job deadline does not cover its bounded execution and retry window")
-        if deadline > funding_expiry(funding):
-            raise PolicyError("grant_deadline_exceeded", "Grant expires before this job's deadline")
-        platform_reset = self._effective_cycle_reset(db, funding, now) if funding.get("funding_policy") == "existing_prepaid_only" else timestamp(funding["platform_limit_reset_at"])
-        if deadline > platform_reset:
-            raise PolicyError("platform_deadline_exceeded", "Refresh platform limit evidence for the job's full completion window")
+        if not provider_cutoff:
+            if deadline > funding_expiry(funding):
+                raise PolicyError("grant_deadline_exceeded", "Grant expires before this job's deadline")
+            platform_reset = self._effective_cycle_reset(db, funding, now) if funding.get("funding_policy") == "existing_prepaid_only" else timestamp(funding["platform_limit_reset_at"])
+            if deadline > platform_reset:
+                raise PolicyError("platform_deadline_exceeded", "Refresh platform limit evidence for the job's full completion window")
 
         outstanding = db.execute("SELECT async_job,status,request_meta,metadata FROM jobs WHERE actual_microusd IS NULL").fetchall()
         if not async_job and sum(not row["async_job"] and row["status"] in ACTIVE_SYNC_STATES for row in outstanding) >= self.sync_job_limit():
@@ -809,7 +844,9 @@ class Ledger:
                 raise PolicyError("duplicate_request", "This task or provider-bound input already has an unresolved API submission; reconcile it before retrying")
 
         weekly_state = None
-        if funding.get("funding_policy") == "existing_prepaid_only":
+        if provider_cutoff:
+            available = amount_microusd
+        elif funding.get("funding_policy") == "existing_prepaid_only":
             available = self._prepaid_available(db, funding, now)
             weekly_state, weekly_usage, _activation_pending = self._weekly_budget_candidate(db, funding, now)
             weekly_remaining = weekly_state["weekly_limit_microusd"] - weekly_usage
@@ -828,7 +865,11 @@ class Ledger:
         meta = {key: request[key] for key in ("capability", "purpose", "model", "tier", "deadline", "activation", "local_timeout_seconds") if key in request}
         meta["request_identity_version"] = REQUEST_IDENTITY_VERSION
         meta["request_identities"] = candidates
-        return {"funding": funding, "deadline": deadline, "available_microusd": available, "request_meta": meta,
+        if provider_cutoff:
+            meta["billing_mode"] = "provider-cutoff"
+        grant_id = (funding.get("funding_window_id") or funding.get("grant_id") or "ac-provider-cutoff"
+                    if provider_cutoff else funding_identity(funding))
+        return {"grant_id": grant_id, "deadline": deadline, "available_microusd": available, "request_meta": meta,
                 "checked_at": now, "weekly_budget_state": weekly_state}
 
     def check_reservation(self, request, amount_microusd: int, *, async_job=False, identity_requests=None):
@@ -850,14 +891,14 @@ class Ledger:
                     weekly["last_admitted_at"] = created_at
                     self._save(db, WEEKLY_BUDGET_STATE_KEY, weekly)
                 db.execute("INSERT INTO jobs(job_id,created_at,updated_at,grant_id,status,async_job,reservation_microusd,request_meta) VALUES (?,?,?,?,?,?,?,?)",
-                           (job_id, created_at, created_at, funding_identity(admission["funding"]), "reserved", int(async_job), amount_microusd,
+                           (job_id, created_at, created_at, admission["grant_id"], "reserved", int(async_job), amount_microusd,
                             _json(admission["request_meta"])))
             except sqlite3.IntegrityError:
                 raise PolicyError("duplicate_job", "Job ID already exists; resume the existing job instead") from None
         return self.get_job(job_id)
 
     def reserve_external_request(self, request, amount_microusd: int, *, async_job=False,
-                                 identity_requests=None):
+                                 identity_requests=None, provider_cutoff=False):
         """Atomically reuse a matching operation or persist its first reservation."""
         if "external_request_id" not in request:
             raise PolicyError("external_request_id_required", "A stable external_request_id is required for correlated admission")
@@ -871,7 +912,7 @@ class Ledger:
                 self.require_external_request_match(job, identity_requests if identity_requests is not None else [request])
                 return job, True
             admission = self._check_reservation(db, request, amount_microusd, async_job=async_job,
-                                                identity_requests=identity_requests)
+                                                identity_requests=identity_requests, provider_cutoff=provider_cutoff)
             created_at = admission["checked_at"].isoformat()
             weekly = admission.get("weekly_budget_state")
             if weekly is not None:
@@ -879,11 +920,12 @@ class Ledger:
                 self._save(db, WEEKLY_BUDGET_STATE_KEY, weekly)
             db.execute("INSERT INTO jobs(job_id,created_at,updated_at,grant_id,status,async_job,reservation_microusd,request_meta,external_request_id_sha256) "
                        "VALUES (?,?,?,?,?,?,?,?,?)",
-                       (job_id, created_at, created_at, funding_identity(admission["funding"]), "reserved",
+                       (job_id, created_at, created_at, admission["grant_id"], "reserved",
                         int(async_job), amount_microusd, _json(admission["request_meta"]), external_hash))
         return self.get_job(job_id), False
 
-    def update_job(self, job_id, status, *, api_id=None, usage=None, actual_microusd=None, artifact=None, metadata=None):
+    def update_job(self, job_id, status, *, api_id=None, usage=None, actual_microusd=None, artifact=None, metadata=None,
+                   ac_billing_refusal=None):
         if status not in STATES:
             raise PolicyError("invalid_job_state", "Unknown local job state")
         if actual_microusd is not None and (isinstance(actual_microusd, bool) or not isinstance(actual_microusd, int) or actual_microusd < 0 or status not in TERMINAL):
@@ -893,6 +935,10 @@ class Ledger:
             if job["actual_microusd"] is not None and (status != job["status"] or actual_microusd != job["actual_microusd"]):
                 raise PolicyError("job_already_settled", "A settled job cannot be changed or resubmitted")
             merged = {**(job["metadata"] or {}), **(metadata or {})}
+            if ac_billing_refusal is not None:
+                config = self._setting(db, "ac_provider_cutoff")
+                if config is not None:
+                    self._save(db, "ac_provider_cutoff", {**config, "refusal": ac_billing_refusal})
             db.execute("UPDATE jobs SET status=?,updated_at=?,api_id=?,usage=?,actual_microusd=?,artifact=?,metadata=? WHERE job_id=?",
                        (status, datetime.now(timezone.utc).isoformat(), api_id or job["api_id"], _json(usage) if usage is not None else _json(job["usage"]),
                         actual_microusd if actual_microusd is not None else job["actual_microusd"], artifact or job["artifact"], _json(merged), job_id))

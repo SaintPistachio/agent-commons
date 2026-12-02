@@ -30,6 +30,8 @@ function fixture(t: TestContext) {
     operation_id: randomUUID(), ...extra,
   });
   return {
+    home,
+    preview: (extra: Record<string, unknown>) => store.planRoute(actor, jobInput(extra)),
     submit: (extra: Record<string, unknown> = {}) => call('job_submit', jobInput(extra)).job,
     internal: (trigger: string, extra: Record<string, unknown> = {}) =>
       store.op_job_submit(actor, jobInput(extra), { trigger }).job,
@@ -51,8 +53,8 @@ test('inferSelection handles each internal trigger', () => {
   const cases = [
     ['auto_review', 'review', 'med'],
     ['room', 'review', 'med'],
-    ['yield', 'deep', 'high'],
-    ['wake', 'deep', 'high'],
+    ['yield', 'deep', 'med'],
+    ['wake', 'deep', 'med'],
     ['resume', 'code', 'med'],
   ] as const;
   for (const [trigger, intent, eff] of cases) {
@@ -64,10 +66,10 @@ test('inferSelection handles each internal trigger', () => {
   }
   const editYield = inferSelection({ mode: 'edit', trigger: 'yield' });
   assert.equal(editYield.intent, 'edit');
-  assert.equal(editYield.eff, 'high');
+  assert.equal(editYield.eff, 'med');
 });
 
-test('risk signals in prompts and context refs raise inferred intent and effort', () => {
+test('risk signals in prompts and context refs raise inferred intent at medium effort', () => {
   const signals = [
     ['schema', 'schema'],
     ['migration', 'migration'],
@@ -88,7 +90,7 @@ test('risk signals in prompts and context refs raise inferred intent and effort'
   for (const [word, code] of signals) {
     const promptSel = inferSelection({ prompt: `Check ${word.toUpperCase()}.` });
     assert.equal(promptSel.intent, 'deep', word);
-    assert.equal(promptSel.eff, 'high', word);
+    assert.equal(promptSel.eff, 'med', word);
     assert.ok(promptSel.reasons.includes(`risk:${code}`), word);
 
     const refSel = inferSelection({ contextRefs: [`file:docs/${word.toUpperCase()}.md`] });
@@ -97,7 +99,7 @@ test('risk signals in prompts and context refs raise inferred intent and effort'
       assert.equal(refSel.eff, 'med', word);
     } else {
       assert.equal(refSel.intent, 'deep', word);
-      assert.equal(refSel.eff, 'high', word);
+      assert.equal(refSel.eff, 'med', word);
       assert.ok(refSel.reasons.includes(`risk:${code}`), word);
     }
   }
@@ -107,7 +109,7 @@ test('risk signals in prompts and context refs raise inferred intent and effort'
   assert.equal(ordinary.eff, 'med');
 });
 
-test('large context raises only inferred effort, with strict size thresholds and a high ceiling', () => {
+test('large context records a reason and defaults to medium', () => {
   const sixRefs = Array.from({ length: 6 }, (_, i) => `file:src/file${i}.ts`);
   assert.equal(inferSelection({ contextRefs: sixRefs }).eff, 'med');
   assert.equal(inferSelection({ prompt: 'x'.repeat(20000) }).eff, 'med');
@@ -118,12 +120,12 @@ test('large context raises only inferred effort, with strict size thresholds and
   ]) {
     const selection = inferSelection(input);
     assert.equal(selection.intent, 'code');
-    assert.equal(selection.eff, 'high');
+    assert.equal(selection.eff, 'med');
     assert.ok(selection.reasons.includes('large_context'));
   }
 
-  const high = inferSelection({ trigger: 'yield', prompt: 'x'.repeat(20001) });
-  assert.equal(high.eff, 'high');
+  const yielded = inferSelection({ trigger: 'yield', prompt: 'x'.repeat(20001) });
+  assert.equal(yielded.eff, 'med');
   const explicit = inferSelection({ eff: 'min', prompt: 'x'.repeat(20001) });
   assert.equal(explicit.eff, 'min');
   assert.equal(explicit.source, 'mixed');
@@ -137,7 +139,7 @@ test('caller values are kept independently, including explicit fast and max', ()
 
   const intentOnly = inferSelection({ intent: 'fast', prompt: 'A security decision.' });
   assert.equal(intentOnly.intent, 'fast');
-  assert.equal(intentOnly.eff, 'high');
+  assert.equal(intentOnly.eff, 'med');
   assert.equal(intentOnly.source, 'mixed');
 
   const effortOnly = inferSelection({ eff: 'low', prompt: 'A security decision.' });
@@ -158,18 +160,18 @@ test('caller values are kept independently, including explicit fast and max', ()
   }
 });
 
-test('automatic inference never chooses max and uses fast/low only for bounded lookups', () => {
+test('automatic inference always uses medium, including bounded lookups', () => {
   const triggers = [undefined, 'auto_review', 'room', 'yield', 'wake', 'resume'];
   for (const trigger of triggers) for (const mode of ['advice', 'edit']) {
     for (const prompt of ['', 'Security.', 'x'.repeat(20001)]) {
       const selection = inferSelection({ trigger, mode, prompt });
       assert.notEqual(selection.intent, 'fast');
-      assert.notEqual(selection.eff, 'max');
+      assert.equal(selection.eff, 'med');
     }
   }
   const lookup = inferSelection({ mode: 'advice', prompt: 'List the files in v2/src.' });
   assert.equal(lookup.intent, 'fast');
-  assert.equal(lookup.eff, 'low');
+  assert.equal(lookup.eff, 'med');
   assert.ok(lookup.reasons.includes('bounded_lookup'));
 });
 
@@ -193,6 +195,20 @@ test('job_submit without intent/eff resolves the API standard profile and record
   });
 });
 
+test('explicit Pro is independent of effort and validated before a job is queued', t => {
+  const f = fixture(t);
+  const job = f.submit({ model: 'gpt-6.2-sol', effort: 'medium', reasoning_mode: 'pro' });
+  assert.equal(job.effort, 'medium');
+  assert.equal(job.options.reasoning_mode, 'pro');
+  assert.equal(job.options.reasoning_mode_source, 'explicit');
+  assert.equal(f.preview({ model: 'gpt-6.2-sol', reasoning_mode: 'pro' }).resolved.reasoning_mode, 'pro');
+  assert.equal(f.submit().options.reasoning_mode, 'standard');
+  assert.throws(() => f.submit({ model: 'gpt-6-luna', reasoning_mode: 'pro' }), { code: 'REASONING_MODE_UNAVAILABLE' });
+  assert.throws(() => f.submit({ model: 'gpt-6.2-sol', reasoning_mode: 'pro', tools: 'project' }), { code: 'INVALID_INPUT' });
+  assert.throws(() => f.submit({ model: 'gpt-6.2-sol', reasoning_mode: 'pro', max_cost_usd: 0.01 }), { code: 'BUDGET_TOO_LOW' });
+  assert.equal(f.db().prepare('SELECT COUNT(*) AS count FROM jobs').get()?.count, 2);
+});
+
 test('explicit fast/low selects Luna and explicit max retains native max', t => {
   const f = fixture(t);
   const fast = f.submit({ intent: 'fast', eff: 'low' });
@@ -213,9 +229,42 @@ test('route=auto sees inferred requirements before choosing its profile', t => {
   const job = f.submit({ route: 'auto', prompt: 'Review the security decision.' });
   assert.equal(job.route, 'openai-api');
   assert.equal(job.model, 'gpt-6.2-sol');
-  assert.equal(job.effort, 'high');
+  assert.equal(job.effort, 'medium');
   assert.equal(job.options.selection.intent, 'deep');
   assert.ok(job.options.selection.reasons.includes('risk:security'));
+});
+
+test('paid advice records a missing model substitution and keeps the same ceiling', t => {
+  const f = fixture(t);
+  const job = f.submit({ model: 'gpt-removed', max_cost_usd: 0.5 });
+  assert.equal(job.model, 'gpt-6.1-terra');
+  assert.equal(job.effort, 'medium');
+  assert.equal(job.options.max_cost_usd, '0.5');
+  assert.equal(job.options.selection_fallback.requested.model, 'gpt-removed');
+  assert.equal(job.options.selection_fallback.used.model, job.model);
+  assert.throws(() => f.submit({ model: 'gpt-removed', max_cost_usd: 0.5, repair: 'off' }), /not a Responses model/);
+});
+
+test('OpenAI advice resolves a documented effort before budgeting and rejects it in exact mode', t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.home, 'openai-public-inventory.json'), JSON.stringify({ models: [
+    { model: 'gpt-6.1-terra', endpoints: ['/v1/responses'], efforts: ['none', 'low', 'medium', 'high', 'xhigh'] },
+    { model: 'gpt-6.2-sol', endpoints: ['/v1/responses'], efforts: ['low', 'high', 'xhigh', 'max'] },
+  ] }));
+  const request = { model: 'gpt-6.1-terra', eff: 'max', max_cost_usd: 0.5 };
+  const preview = f.preview(request);
+  assert.equal(preview.resolved.effort, 'xhigh');
+  const job = f.submit(request);
+  assert.equal(job.model, request.model);
+  assert.equal(job.effort, 'xhigh');
+  assert.equal(job.options.selection_fallback.requested.effort, 'max');
+  assert.equal(job.options.selection_fallback.used.effort, 'xhigh');
+  assert.match(f.preview({ ...request, repair: 'off' }).resolved.error, /does not support reasoning effort max/);
+  assert.throws(() => f.submit({ ...request, repair: 'off' }), /does not support reasoning effort max/);
+
+  const inferred = f.submit({ model: 'gpt-6.2-sol', max_cost_usd: 0.5 });
+  assert.equal(inferred.options.selection.eff, 'med');
+  assert.equal(inferred.effort, 'low');
 });
 
 test('internal origins use inference and resume preserves copied native fields', t => {
@@ -226,7 +275,7 @@ test('internal origins use inference and resume preserves copied native fields',
 
   const yielded = f.internal('yield');
   assert.equal(yielded.options.selection.intent, 'deep');
-  assert.equal(yielded.effort, 'high');
+  assert.equal(yielded.effort, 'medium');
 
   // Use a valid Responses model distinct from the inferred code profile's model.
   const resumed = f.internal('resume', { model: 'gpt-6-luna', effort: 'low' });

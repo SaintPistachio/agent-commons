@@ -34,28 +34,37 @@ function complete(job: Json, ctx: RunContext, cwd: string, code: number | null, 
     reported_model: typeof output?.model === 'string' && output.model.startsWith('claude-') ? output.model
       : Object.keys(output?.modelUsage ?? {}).find(model => model.startsWith('claude-'))
         ?? (typeof output?.model === 'string' ? output.model : Object.keys(output?.modelUsage ?? {})[0] ?? null) };
+  const usage_detail = { uncached_input: output?.usage?.input_tokens, cached_input: output?.usage?.cache_read_input_tokens,
+    cache_write_input: output?.usage?.cache_creation_input_tokens, reasoning: output?.usage?.reasoning_tokens };
   if (code === 0 && output && output.is_error !== true) {
     if (usage.reported_model) ctx.store.markModelValidated(claude.capabilities.id, usage.reported_model);
-    return ctx.finish('completed', { exit_code: code, result, turns, changed_files: changed, ...usage });
+    return ctx.finish('completed', { exit_code: code, result, turns, changed_files: changed, ...usage, usage_detail });
   }
   const stderrTail = fs.readFileSync(path.join(ctx.dir, 'stderr.log'), 'utf8').slice(-500).trim();
-  // A usage or rate limit is a quota stop (the store records a cooldown), not a CLI fault worth re-probing.
   const said = [result ?? '', stderrTail].join('\n');
-  if (QUOTA.test(said)) {
+  if (/^[ \t]*Failed to authenticate:/im.test(said)) {
+    return ctx.finish('failed', { exit_code: code, result, turns, changed_files: changed, ...usage,
+      error: 'CLAUDE_AUTH_REQUIRED: Claude Code sign-in required. Run claude auth login --claudeai.' });
+  }
+  // A usage or rate limit is a quota stop (the store records a cooldown), not a CLI fault worth re-probing.
+  const exhausted = USAGE_EXHAUSTED.test(said);
+  if (exhausted || QUOTA.test(said)) {
     const until = cooldownUntil(said);
     const window = /\bweek(?:ly)?\b/i.test(said) ? 'weekly' : '5h';
     return ctx.finish('failed', { exit_code: code, result, turns, changed_files: changed, ...usage,
       error: `QUOTA_EXHAUSTED: ${said.trim().split(/\r?\n/)[0].slice(0, 300)}` },
-      { usage: [{ pool: 'default', window, remaining_percent: 0, resets_at: until, closed: true }] });
+      exhausted ? { usage: [{ pool: 'default', window, remaining_percent: 0, resets_at: until, closed: true }] } : undefined);
   }
   const errText = [stderrTail, output?.is_error === true && typeof result === 'string' ? result : ''].join('\n');
   if (ENTITLEMENT_ERROR_PATTERN.test(errText) && typeof job.model === 'string' && job.model) {
     ctx.store.markModelUnentitled(claude.capabilities.id, job.model, errText.trim().split(/\r?\n/)[0].slice(0, 200));
   }
+  const subtype = output?.subtype === 'success' ? 'error' : output?.subtype ?? 'error';
   ctx.finish('failed', { exit_code: code, result, turns, changed_files: changed, ...usage,
-    error: output ? `CLI_ERROR: ${output.subtype ?? 'error'}` : `NO_RESULT${stderrTail ? ': ' + stderrTail : ''}` });
+    error: output ? `CLI_ERROR: ${subtype}` : `NO_RESULT${stderrTail ? ': ' + stderrTail : ''}` });
 }
 const QUOTA = /\b\d+-hour limit\b|usage limit|rate limit|limit reached|quota|too many requests|\b429\b/i;
+const USAGE_EXHAUSTED = /\b\d+-hour limit\b|\b(?:usage|weekly|session) limit\b|\bquota (?:exhausted|exceeded)\b|\bhit your limit\b[^\r\n]*\bresets?\b/i;
 
 /** Flags launch() passes; the probe checks that `claude --help` still documents each one. */
 const FLAGS = ['-p, --print', '--output-format', '--permission-mode', '--tools', '--allowedTools', '--model', '--effort', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '--settings', '--mcp-config', '--disallowedTools', '--add-dir'];
@@ -85,7 +94,7 @@ export function claudeArgs(command: RouteCommand, job: Json, mcpConfig?: string)
     '--setting-sources', 'user', '--settings', '{"disableAllHooks":true}',
     ...(toolset && mcpConfig ? ['--mcp-config', mcpConfig] : []),
     '--permission-mode', job.mode === 'edit' ? 'acceptEdits' : 'default',
-    ...(job.options?.patch_turn ? ['--tools', ''] : [
+    ...(job.options?.patch_turn || job.options?.workload ? ['--tools', ''] : [
       ...(job.mode === 'advice' ? ['--tools', ADVICE_TOOLS.join(',')] : []),
       '--allowedTools', ...(job.mode === 'edit' ? EDIT_TOOLS : ADVICE_TOOLS),
       ...(toolset && mcpConfig ? claudeToolsetAllowed(toolset) : []),
@@ -97,7 +106,7 @@ export function claudeArgs(command: RouteCommand, job: Json, mcpConfig?: string)
 
 export const claude: PlatformAdapter = {
   // Ceiling 1: multiple simultaneous headless runs have not been verified.
-  capabilities: { id: 'claude', family: 'anthropic', transport: 'cli', billing: 'sub', modes: ['advice', 'edit'], supportsShellInEdit: false, hasWorkspaceReadTools: true,
+  capabilities: { id: 'claude', family: 'anthropic', transport: 'cli', billing: 'sub', modes: ['advice', 'edit'], supportsShellInEdit: false, hasWorkspaceReadTools: true, oneOffAdvice: false,
     maxPromptChars: 200000, maxTimeoutMinutes: 240, defaultTimeoutMinutes: 30, quotaGroup: 'claude-sub', defaultModel: null, maxConcurrent: 1, maxConcurrentCeiling: 1, short: 'claude' },
   // Trusted tracked profiles can use aliases. Without trusted metadata, leave the model to the CLI.
   profiles: profileGrid(['advice', 'edit'], claudeFallback, cliEfforts),
@@ -151,9 +160,11 @@ export const claude: PlatformAdapter = {
   validate: () => ({}),
   launch(job, ctx) {
     launchSelectedCli(job, ctx, cli, resolveClaude, (command, version) => {
-      const choice = queuedCliSelection(readClaudeModels(version), job);
+      const choice = queuedCliSelection(readClaudeModels(version), job, ctx.store.modelEntitlements('claude'));
       if (choice.error) return ctx.finish('failed', { error: `MODEL_SELECTION_UNVERIFIED: ${choice.error}; resubmit after refreshing the CLI catalog` });
-      if (choice.fallback) ctx.annotate({ model_source: choice.fallback });
+      if (choice.fallback) ctx.annotate(choice.fallback.requested
+        ? { dispatch_selection_fallback: choice.fallback }
+        : { model_source: choice.fallback });
       const dispatched = { ...job, model: choice.model, effort: choice.effort };
       let mcpConfig: string | undefined;
       if (job.options?.toolset) { mcpConfig = path.join(ctx.dir, 'mcp-toolset.json'); fs.writeFileSync(mcpConfig, claudeToolsetConfig(job.options.toolset)); }

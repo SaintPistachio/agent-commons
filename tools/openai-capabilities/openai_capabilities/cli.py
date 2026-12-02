@@ -41,14 +41,18 @@ def main(argv=None):
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--policy", type=Path, default=PACKAGE_ROOT / "policy.json")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("status", "disable", "enable", "credits", "refresh-costs"):
+    for name in ("status", "disable", "enable", "enable-ac-billing", "disable-ac-billing"):
         sub.add_parser(name)
+    for name in ("credits", "refresh-costs"):
+        sub.add_parser(name).add_argument("--ac-job", action="store_true")
     sub.add_parser("model-catalog", help="Read the designated project's model list without inference or accounting")
     sub.add_parser("lookup", help="Read a recorded external operation without submitting or retrieving provider data").add_argument(
         "--external-request-id", required=True)
     for name in ("dry-run", "invoke", "batch-submit"):
         operation = sub.add_parser(name)
         operation.add_argument("--request", type=Path, required=True)
+        if name == "invoke":
+            operation.add_argument("--ac-job", action="store_true")
         if name in ("dry-run", "invoke"):
             operation.add_argument("--local-deadline-utc", help="Frozen host execution cutoff; does not change funding admission")
         operation.add_argument("--activation", action="store_true", help="Charge this job against the aggregate $1 activation allowance")
@@ -95,8 +99,15 @@ def main(argv=None):
                 result = {"status": "disabled", "enabled": False, "pending_jobs": service.ledger.pending(),
                           "next_action": "Recorded jobs remain available through resume"}
             case "enable": result = service.enable()
-            case "credits": result = service.credits()
-            case "refresh-costs": result = service.refresh_costs()
+            case "enable-ac-billing" | "disable-ac-billing":
+                enabled = args.command == "enable-ac-billing"
+                if enabled:
+                    service.credential_loader(service.policy, service.root)
+                result = {"status": "configured", "ac_billing": service.ledger.configure_ac_billing(enabled)}
+            case "credits": result = service.credits(ac_job=args.ac_job)
+            case "refresh-costs":
+                ac_billing = service.ledger.ac_billing() if args.ac_job else None
+                result = {"status": "skipped", "ac_billing": ac_billing} if ac_billing else service.refresh_costs()
             case "refresh-funding":
                 service.ledger.refresh_funding(read_json(args.snapshot))
                 result = service.status()
@@ -114,7 +125,10 @@ def main(argv=None):
                             item["request"]["activation"] = True
                     else:
                         request["activation"] = True
-                result = {"dry-run": service.dry_run, "invoke": service.invoke, "batch-submit": service.batch_submit}[args.command](request, **({"local_deadline_utc": args.local_deadline_utc} if getattr(args, "local_deadline_utc", None) is not None else {}))
+                options = {"local_deadline_utc": args.local_deadline_utc} if getattr(args, "local_deadline_utc", None) is not None else {}
+                if args.command == "invoke" and args.ac_job:
+                    options["ac_job"] = True
+                result = {"dry-run": service.dry_run, "invoke": service.invoke, "batch-submit": service.batch_submit}[args.command](request, **options)
             case _: result = service.resume(args.job_id, args.command)
         # Keep JSON machine-readable on Windows consoles whose active code page
         # cannot encode arbitrary provider output. Escaping non-ASCII here must

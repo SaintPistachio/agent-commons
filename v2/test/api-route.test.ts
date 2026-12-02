@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Store, type Actor } from '../src/store.ts';
 import { Runner } from '../src/runner.ts';
+import { replyUsage } from '../src/adapters/shared.ts';
 
 const FAKE = fileURLToPath(new URL('./fixtures/fake-openai-helper.mjs', import.meta.url));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -107,6 +108,76 @@ test('an API job refreshes costs, then invokes the helper once with the job id a
   assert.deepEqual(invoke.request.purpose, { kind: 'coding_assistance', description: API.purpose, deliverable: API.deliverable });
   assert.equal(invoke.request.max_cost_usd, '0.25'); assert.equal(invoke.request.capability, 'responses');
   assert.deepEqual(invoke.request.payload, { input: 'Review this excerpt', max_output_tokens: 2048, reasoning: { effort: 'low' } });
+});
+
+test('a paid output-limit failure saves partial text without marking it as a completed answer', async t => {
+  const f = fixture(t);
+  const job = f.submit('INCOMPLETE-TOKENS-FIXTURE', { repair: 'off' });
+  f.runner().start();
+  const done = await f.until(job.id, ['completed', 'failed', 'needs_review']);
+  const handle = f.store.handleOf('j', job.id)!;
+  assert.equal(done.status, 'failed');
+  assert.equal(done.error, 'HELPER_INCOMPLETE: max_output_tokens');
+  assert.equal(done.cost_usd, '0.020000');
+  const raw = f.call('air_get', { handles: handle, raw: true }).raw[0];
+  assert.equal(raw.content, 'One confirmed finding before the limit.');
+  assert.equal(raw.complete, false);
+  assert.equal(raw.reason, 'Provider output limit reached');
+  assert.equal(f.calls().filter(c => c.command === 'invoke').length, 1);
+});
+
+test('restart recovers provider-limited partial text without replaying a paid request', async t => {
+  const f = fixture(t);
+  const job = f.submit('SLEEP until the service stops');
+  const runner = f.runner();
+  runner.start();
+  await untilCall(f, 'invoke');
+  runner.stop();
+  const artifact = path.join(f.helperDir, 'limited.json');
+  const text = 'Retained provider review evidence.';
+  fs.writeFileSync(artifact, JSON.stringify({ status: 'incomplete', output: { text, incomplete_details: { reason: 'max_output_tokens' } } }));
+  fs.writeFileSync(path.join(f.helperDir, 'lookup.json'), JSON.stringify({ status: 'incomplete', job_id: 'hj-limited', artifact, cost_usd: '0.020000' }));
+  f.runner().start();
+  const deadline = Date.now() + 5000;
+  let recovered;
+  do {
+    recovered = f.call('job_status', { job_id: job.id }).job;
+    if (recovered.result === text) break;
+    await sleep(50);
+  } while (Date.now() < deadline);
+  assert.equal(recovered.result, text);
+  assert.equal(recovered.status, 'needs_review');
+  assert.equal(recovered.cost_usd, '0.020000');
+  assert.equal(f.calls().filter(c => c.command === 'invoke').length, 1);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM jobs').get()?.n, 1);
+});
+
+test('Pro sends the mode alongside effort through the central helper', async t => {
+  const f = fixture(t);
+  const registry = new URL('../../tools/openai-capabilities/registry.json', import.meta.url);
+  fs.copyFileSync(registry, path.join(f.helperDir, 'registry.json'));
+  const job = f.submit('Review the transaction outcome', { model: 'gpt-6.2-sol', reasoning_mode: 'pro', effort: 'medium' });
+  f.runner().start();
+  const done = await f.until(job.id, ['completed', 'failed', 'needs_review']);
+  assert.equal(done.status, 'completed', done.error);
+  const invokes = f.calls().filter(call => call.command === 'invoke');
+  assert.equal(invokes.length, 1);
+  assert.equal(invokes[0].request.external_request_id, job.id);
+  assert.equal(invokes[0].request.max_cost_usd, API.max_cost_usd);
+  assert.deepEqual(invokes[0].request.payload.reasoning, { mode: 'pro', effort: 'medium' });
+});
+
+test('OpenAI cached and reasoning buckets preserve the reported totals', () => {
+  const fields = replyUsage({ usage: {
+    input_tokens: 3150, input_tokens_details: { cached_tokens: 42, cache_write_tokens: 7 },
+    output_tokens: 8192, output_tokens_details: { reasoning_tokens: 8192 },
+  } });
+  assert.equal(fields.tokens_in, 3150);
+  assert.equal(fields.tokens_out, 8192);
+  assert.deepEqual(fields.usage_detail, {
+    cached_input: 42, cache_write_input: 7, uncached_input: 3108, reasoning: 8192, output_excluding_reasoning: 0,
+  });
+  assert.equal(replyUsage({ usage: { output_tokens: 8192 } }).usage_detail.output_excluding_reasoning, null);
 });
 
 test('an admission refusal fails the job with the helper code and spends nothing', async t => {

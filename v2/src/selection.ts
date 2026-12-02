@@ -58,18 +58,16 @@ export function inferSelection(input: SelectionInput): Selection {
   const refs = input.contextRefs ?? [];
   const reasons: string[] = [];
   let inferredIntent: Intent = 'code';
-  let inferredEff: Eff = 'med';
 
   if (input.trigger === 'yield' || input.trigger === 'wake') {
     inferredIntent = 'deep';
-    inferredEff = 'high';
     reasons.push(`trigger:${input.trigger}`);
   } else if (input.trigger === 'auto_review' || input.trigger === 'room') {
     inferredIntent = 'review';
     reasons.push(`trigger:${input.trigger}`);
   }
 
-  // Edit mode determines the role, while a yield/wake can still raise its intensity.
+  // Edit mode determines the role independently of the effort default.
   if (input.mode === 'edit') {
     inferredIntent = 'edit';
     reasons.push('mode:edit');
@@ -86,20 +84,16 @@ export function inferSelection(input: SelectionInput): Selection {
   }
   for (const word of matchedRisk) {
     inferredIntent = 'deep';
-    inferredEff = 'high';
     reasons.push(`risk:${word}`);
   }
 
   if (refs.length > 6 || prompt.length > 20000) {
-    // Stage A starts at med or high, so one capped step always yields high.
-    inferredEff = 'high';
     reasons.push('large_context');
   }
 
   if (input.mode !== 'edit' && !input.trigger && matchedRisk.size === 0 && refs.length <= 2 && prompt.length <= 600
       && BOUNDED_LOOKUP_CUES.test(prompt) && !HEAVY_WORK_CUES.test(prompt)) {
     inferredIntent = 'fast';
-    inferredEff = 'low';
     reasons.push('bounded_lookup');
   }
 
@@ -109,7 +103,7 @@ export function inferSelection(input: SelectionInput): Selection {
   const hasEff = input.eff != null;
   return {
     intent: input.intent ?? inferredIntent,
-    eff: input.eff ?? inferredEff,
+    eff: input.eff ?? 'med',
     source: hasIntent && hasEff ? 'caller' : hasIntent || hasEff ? 'mixed' : 'inferred',
     reasons,
   };

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Store, type Actor } from './store.ts';
 import { SCHEMA_VERSION } from './schema.ts';
@@ -38,9 +39,9 @@ import { loadWorkerPolicy, NATIVE_WORKER_ROUTES, releaseWorkerPolicy, resetLocal
  *   stop                     ask the running service to stop gracefully (exit 0: stopped or not running; 3: not supported)
  *   status                   service health, platforms and cooldowns, jobs needing review, inboxes, worktrees
  *   backup [--keep 10]       copy the database to backups\ with SQLite's backup API (safe while running)
- *   bundle-create --out FILE [--helper-root DIR] (--standard-archive | --recovery-key FILE | --passphrase-stdin)   create an encrypted backup and its sidecars
- *   bundle-verify --source FILE (--standard-archive | --recovery-key FILE | --passphrase-stdin)   verify an encrypted backup
- *   bundle-restore --source FILE [--helper-root DIR | --skip-helper] (--standard-archive | --recovery-key FILE | --passphrase-stdin)   restore an encrypted backup into a new home
+ *   bundle-create --out FILE [--helper-root DIR] (--standard-archive | --recovery-key FILE | --passphrase-stdin)   create a backup and its sidecars
+ *   bundle-verify --source FILE (--standard-archive | --recovery-key FILE | --passphrase-stdin)   verify a backup
+ *   bundle-restore --source FILE [--helper-root DIR | --skip-helper] (--standard-archive | --recovery-key FILE | --passphrase-stdin)   restore a backup into a new home
  *   probe [--clear-cooldown [ROUTE]]   run every platform probe now (no prompt is sent); optionally end cooldowns
  *   stats                    consult value rate (verdicts by trigger and route) and each route's reliability
  *   job-diff JOB             a job's changes (its worktree, or its saved diff)
@@ -49,6 +50,7 @@ import { loadWorkerPolicy, NATIVE_WORKER_ROUTES, releaseWorkerPolicy, resetLocal
  *   job-drop JOB [--force]   remove a finished edit job's worktree and branch (dirty or unmerged needs --force)
  *   job-settle JOB --as failed|cancelled --reason TEXT   close a needs_review job after checking it with its platform
  *                            (never re-runs it; settle a paid job's reservation in the central helper first)
+ *   issue-update iN --version N [--as acknowledged|resolved] [--task tN] [--reason TEXT --evidence REF]
  *   prune [--older-than-days 14] [--keep-releases 5] [--dry-run] [--force]   remove old job folders, releases, worktrees
  *   rotate-log [--max-mb 10] move logs\service.log to service.log.1 when it is too big (service stopped)
  *   project-create --name N [--root DIR] [--objective TEXT]   create a project (apps on the AIR profile cannot)
@@ -58,7 +60,7 @@ import { loadWorkerPolicy, NATIVE_WORKER_ROUTES, releaseWorkerPolicy, resetLocal
  *   set-actor ACTOR [--family F] [--adapter A]   tag an app's actor with its model family and headless adapter
  *   air-decode --project P [--since N] [--limit N]   print the activity feed in plain English (read-only)
  *   limits [--route R --max N] [--global N] [--clear]   jobs running at once: set or clear operator limits, print the effective table
- *   route-plan --prompt TEXT [--intent I] [--eff E] [--mode M] [--route R] [--cost C] [--ctx a,b] [--tools S] [--max-usd N] [--max-tok N] [--actor A]   dry-run route/model/effort selection and cost comparison (read-only)
+ *   route-plan --prompt TEXT [--intent I] [--eff E] [--effort LEVEL] [--reasoning-mode standard|pro] [--repair auto|off] [--mode M] [--route R] [--cost C] [--ctx a,b] [--tools S] [--max-usd N] [--max-tok N] [--actor A]   dry-run route/model/effort selection and cost comparison (read-only)
  *   model-access --route R --model M (--entitled | --unavailable [--reason TEXT])   record whether a model is entitled on this route
  *   tools                    the shared tool manifest (<home>\tools.json) and each app's state (read-only)
  *   tools-install --app codex|claude|antigravity [--only a,b] [--apply]   set the manifest's skills and MCP servers up for
@@ -82,7 +84,7 @@ const VALUED = new Set(['--home', '--port', '--keep', '--older-than-days', '--ke
   '--connection', '--root', '--packet-file', '--packet', '--op', '--handles', '--grep', '--max-chars', '--out', '--out-dir', '--wait', '--exclude-family', '--mode', '--advance', '--objective',
   '--max-minutes', '--route', '--routes', '--max', '--global', '--cwd', '--verify', '--app', '--only',
   '--prompt', '--intent', '--eff', '--cost', '--ctx', '--tools', '--max-usd', '--max-tok', '--model', '--reason', '--actor',
-  '--source', '--helper-root', '--url', '--staging-parent', '--recovery-key', '--query']);
+  '--source', '--helper-root', '--gemini-helper-root', '--url', '--staging-parent', '--recovery-key', '--query', '--as', '--check', '--started-at']);
 /** The first argument after the command that is neither an option nor an option's value. */
 const positional = () => args.slice(1).find((a, i, all) => !a.startsWith('--') && !VALUED.has(all[i - 1]));
 
@@ -458,6 +460,7 @@ function inventoryFreshness(store: Store, route: string): string {
   const state = !latest ? 'unavailable' : discovery?.error || Date.now() - Date.parse(latest) > 26 * 60 * 60 * 1000
     ? 'stale' : 'current';
   return 'Model inventory ' + state + '; last successful observation ' + (latest ?? 'none') +
+    (discovery?.last_attempt_at ? '; last refresh attempt ' + discovery.last_attempt_at : '') +
     (discovery?.error ? '; ' + discovery.error : '');
 }
 const need = (value: string | undefined, what: string) => { if (!value) { console.error(`${command} needs ${what}`); process.exit(2); } return value; };
@@ -484,6 +487,7 @@ const withBundleCredential = async <T>(work: (credential: BundleCredential) => T
   finally { credential.recoveryKey?.fill(0); }
 };
 const bundleHelperRoot = () => flag('helper-root') ? need(option('helper-root'), '--helper-root DIR') : undefined;
+const bundleGeminiRoot = () => flag('gemini-helper-root') ? need(option('gemini-helper-root'), '--gemini-helper-root DIR') : undefined;
 const bundleStagingParent = () => flag('staging-parent') ? need(option('staging-parent'), '--staging-parent DIR') : undefined;
 /** The running-limits table: each route's adapter default, operator override, hard ceiling and effective limit; then the global limit. */
 const printLimits = (store: Store) => {
@@ -647,10 +651,12 @@ switch (command) {
     }
     const excluded = new Set(readPublicInventory(home).excluded ?? []);
     const showAntigravity = route === undefined || route === 'antigravity';
-    const acp = showAntigravity && resolveAntigravityAcp()
-      ? acpInventorySummary(home) ?? 'Antigravity ACP catalog unavailable' : undefined;
+    const agState = store.platformState('antigravity');
+    const acpSelected = showAntigravity && !!resolveAntigravityAcp(undefined, undefined, agState?.bin_path);
+    const acpCurrent = acpSelected ? acpInventorySummary(home, agState?.binary_sha256 ?? null) : undefined;
+    const acp = acpSelected ? acpCurrent ?? 'Antigravity ACP catalog unavailable' : undefined;
     const rows = store.routeModels(route).filter(row => {
-      if (row.route === 'antigravity' && acp) return row.source === 'acp-catalog' && row.state !== 'retired';
+      if (row.route === 'antigravity' && acp) return !!acpCurrent && row.source === 'acp-catalog' && row.state !== 'retired';
       if (row.route === 'gemini-api') return !row.superseded_by && row.state !== 'retired';
       if (row.route === 'openai-api') return !row.superseded_by && row.state !== 'retired'
         && !isRestrictedOpenAIModel(row.model) && !excluded.has(row.model);
@@ -688,7 +694,7 @@ switch (command) {
   }); break;
   case 'route-bin': await withStore(async store => {
     const route = option('route', '') ?? '', file = option('path', '') ?? '', clear = flag('clear');
-    const platform = allAdapters().find(a => a.capabilities.id === route && a.capabilities.transport === 'cli' && a.binaries);
+    const platform = allAdapters().find(a => a.capabilities.id === route && (a.capabilities.transport === 'cli' || route === 'antigravity') && a.binaries);
     if (!platform) throw new Error('route-bin requires --route for a direct CLI route');
     if ((file && clear) || (flag('path') && (!file || file.startsWith('--'))))
       throw new Error('use --path P or --clear, not both');
@@ -706,6 +712,24 @@ switch (command) {
     console.log(await cliUpdateCommand(platform, { on: flag('on'), off: flag('off'), now: flag('now') },
       store, route => new Prober(store, home).updateNow(route)));
   }); break;
+  case 'cli-update-recover': {
+    const route = need(option('route'), '--route ROUTE');
+    if (!allAdapters().some(a => a.capabilities.id === route && a.update)) throw new Error('Select a native route with a CLI updater');
+    if (!flag('confirmed-stopped')) throw new Error('Verify the previous updater exited, then pass --confirmed-stopped');
+    const started = need(option('started-at'), '--started-at <timestamp shown in status>');
+    const runtimeFile = path.join(home, 'runtime.json');
+    if (fs.existsSync(runtimeFile)) {
+      assertRegularTokenFile(runtimeFile);
+      const pid = JSON.parse(fs.readFileSync(runtimeFile, 'utf8')).pid;
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Cannot verify the Agent Commons service is stopped');
+      // A live PID is sufficient reason to refuse, including when the PID was reused.
+      try { process.kill(pid, 0); throw new Error('Stop the Agent Commons service before recovering the update'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+    }
+    await withStore(store => store.recoverCliUpdate(route, started));
+    console.log(`${route}: interrupted update recorded as failed; a fresh probe is required before jobs run`);
+    break;
+  }
   case 'sdk-update': await withStore(async store => {
     const { sdkUpdateCommand } = await import('./sdk-update-command.ts');
     const requested = option('route', '');
@@ -737,28 +761,31 @@ switch (command) {
     const outFile = need(option('out'), '--out FILE');
     const helperRoot = bundleHelperRoot();
     const { file, sha256File, metaFile, sha256, bytes, manifest } = await withBundleCredential(credential => createBackupBundle({
-      home, outFile, helperRoot, stagingParent: bundleStagingParent(), ...credential,
+      home, outFile, helperRoot, geminiHelperRoot: bundleGeminiRoot(), stagingParent: bundleStagingParent(), ...credential,
     }));
     print({ file, sha256File, metaFile, sha256, bytes, schema: manifest.ac_schema,
-      artifacts: manifest.artifact_count, hasHelperLedger: manifest.has_helper_ledger });
+      artifacts: manifest.artifact_count, hasHelperLedger: manifest.has_helper_ledger, hasGeminiLedger: manifest.has_gemini_ledger === true });
     break;
   }
   case 'bundle-verify': {
     const sourceFile = need(option('source'), '--source FILE');
     const { file, sha256, manifest } = await withBundleCredential(credential => verifyBackupBundle({ sourceFile, stagingParent: bundleStagingParent(), ...credential }));
     print({ file, sha256, schema: manifest.ac_schema, artifacts: manifest.artifact_count,
-      hasHelperLedger: manifest.has_helper_ledger });
+      hasHelperLedger: manifest.has_helper_ledger, hasGeminiLedger: manifest.has_gemini_ledger === true });
     break;
   }
   case 'bundle-restore': {
     const sourceFile = need(option('source'), '--source FILE');
     const helperRoot = bundleHelperRoot();
+    const geminiHelperRoot = bundleGeminiRoot();
     const skipHelper = flag('skip-helper');
-    if (helperRoot && skipHelper) throw new Error('Use --helper-root or --skip-helper, not both');
-    const { file, schema, running, queued, artifacts, helperRestored } = await withBundleCredential(credential => restoreBackupBundle({
-      sourceFile, home, helperRoot, skipHelper, stagingParent: bundleStagingParent(), schemaVersion: SCHEMA_VERSION, ...credential,
+    const skipGeminiHelper = flag('skip-gemini-helper');
+    if ((helperRoot || geminiHelperRoot) && skipHelper) throw new Error('Use explicit helper roots or --skip-helper, not both');
+    if (geminiHelperRoot && skipGeminiHelper) throw new Error('Use --gemini-helper-root or --skip-gemini-helper, not both');
+    const { file, schema, running, queued, artifacts, helperRestored, geminiRestored } = await withBundleCredential(credential => restoreBackupBundle({
+      sourceFile, home, helperRoot, geminiHelperRoot, skipHelper, skipGeminiHelper, stagingParent: bundleStagingParent(), schemaVersion: SCHEMA_VERSION, ...credential,
     }));
-    print({ home, file, schema, running, queued, artifacts, helperRestored });
+    print({ home, file, schema, running, queued, artifacts, helperRestored, geminiRestored });
     break;
   }
   case 'restore': {
@@ -823,6 +850,19 @@ switch (command) {
     let live = 'not running';
     try { const runtime = JSON.parse(fs.readFileSync(path.join(home, 'runtime.json'), 'utf8')); live = `running at ${runtime.url} (pid ${runtime.pid}, since ${runtime.started_at})`; } catch { /* stopped */ }
     console.log(`service: ${live}; schema ${counts.schema_version}; jobs running ${counts.running_jobs}, queued ${counts.queued_jobs}, needs review ${counts.needs_review_jobs}`);
+    const dateCheckFile = path.join(home, 'automation', 'date-checks.json');
+    if (fs.existsSync(dateCheckFile)) {
+      try {
+        const checks = JSON.parse(fs.readFileSync(dateCheckFile, 'utf8'));
+        for (const name of ['codex-route-test', 'gemini-assessment']) {
+          const entry = checks?.[name];
+          if (!entry || typeof entry !== 'object') continue;
+          const at = typeof entry.done === 'string' ? Date.parse(entry.done) : NaN;
+          const attempts = Number.isSafeInteger(entry.attempts) && entry.attempts >= 0 ? entry.attempts : 0;
+          console.log(`historical date check ${name}: ${Number.isFinite(at) ? 'completed ' + new Date(at).toISOString() : 'no completion recorded'} (${attempts} attempts)`);
+        }
+      } catch { console.log('historical date checks: receipt could not be read'); }
+    }
     try {
       const loadedPolicy = loadWorkerPolicy(home);
       console.log(loadedPolicy.source === 'local-file' && loadedPolicy.config
@@ -839,7 +879,9 @@ switch (command) {
       const platform = allAdapters().find(a => a.capabilities.id === s.adapter_id);
       console.log('    ' + inventoryFreshness(store, s.adapter_id));
       if (s.adapter_id === 'antigravity') {
-        const inventory = resolveAntigravityAcp() ? acpInventorySummary(home) ?? 'Antigravity ACP catalog unavailable'
+        const acpTarget = resolveAntigravityAcp(undefined, undefined, s.bin_path);
+        console.log(`    transport: ${s.bin_source === 'acp' ? 'native ACP' : acpTarget ? 'native ACP (not qualified)' : 'guarded helper'}`);
+        const inventory = acpTarget ? acpInventorySummary(home, s.binary_sha256 ?? null) ?? 'Antigravity ACP catalog unavailable'
           : antigravityInventorySummary(home);
         console.log('    ' + inventory);
       }
@@ -867,6 +909,7 @@ switch (command) {
         } catch { /* ignore malformed metadata */ }
       }
       if (platform?.update) console.log(`    ${cliUpdateStatusLine(s, platform.upstreamTrack)}`);
+      if (platform?.update && s.last_update_result === 'running') console.log(`    CLI update started at ${s.last_update_at}`);
       if (platform?.sdk) console.log(`    ${sdkStatusLine(s)}`);
       if (platform?.modelSourceStatus) {
         console.log(`    ${platform.modelSourceStatus(s.probe_state === 'verified' ? s.bin_version ?? null : null)}`);
@@ -906,6 +949,24 @@ switch (command) {
     console.log(`running limits: ${limits.rows.map(r => `${r.route} ${r.effective}${r.override === null ? '' : '*'}`).join(', ')}; global ${limits.global}${limits.globalOverride === null ? '' : '*'} (* set by the operator; change with limits)`);
   }, releaseWorkerPolicy); break;
   case 'job-diff': await withStore(store => console.log(jobDiff(store, need(positional(), 'a job (j5 or its ID)')))); break;
+  case 'issue-update': {
+    const db = new DatabaseSync(path.join(home, 'commons.sqlite'), { readOnly: true });
+    try {
+      if (db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION)
+        throw new Error('Issue triage requires a home already migrated by the matching Agent Commons release.');
+    } finally { db.close(); }
+    await withStore(store => {
+      const operator = store.db.prepare("SELECT id,name,role FROM actors WHERE role='operator' LIMIT 1").get() as Actor | undefined;
+      if (!operator) throw new Error('issue-update needs an initialized home');
+      const id = /^i([1-9]\d*)$/u.exec(need(positional(), 'an issue handle (iN)'));
+      if (!id) throw new Error('Use an issue handle such as i1.');
+      const issue = store.triageIssue(Number(id[1]), Number(need(option('version'), '--version N')), operator, {
+        status: option('as'), reason: option('reason'), evidence: option('evidence'), task: option('task'),
+      });
+      console.log(`i${issue.id}@v${issue.version} ${issue.status}`);
+    });
+    break;
+  }
   case 'job-settle': await withStore(store => {
     const operator = store.db.prepare("SELECT id FROM actors WHERE role='operator' LIMIT 1").get() as any;
     if (!operator) { console.error('job-settle needs an initialized home'); process.exit(2); }
@@ -934,8 +995,14 @@ switch (command) {
     const plan = store.planRoute(actor, {
       prompt,
       ...(option('route') ? { route: option('route') } : {}),
+      ...(option('project') ? { project_id: option('project') } : {}),
+      ...(option('cwd') ? { cwd: option('cwd') } : {}),
+      ...(option('proto') ? { protocol: option('proto') } : {}),
       ...(option('intent') ? { intent: option('intent') } : {}),
       ...(option('eff') ? { eff: option('eff') } : {}),
+      ...(option('effort') ? { effort: option('effort') } : {}),
+      ...(option('reasoning-mode') !== undefined ? { reasoning_mode: option('reasoning-mode') } : {}),
+      ...(option('repair') ? { repair: option('repair') } : {}),
       ...(option('mode') ? { mode: option('mode') } : {}),
       ...(option('check') ? { check: option('check') } : {}),
       ...(option('cost') ? { cost: option('cost') } : {}),
@@ -1110,6 +1177,6 @@ switch (command) {
     break;
   }
   default:
-    console.error('usage: cli.ts init|add-client|rotate-client|import-v1|serve|stop|status|stats|backup|restore|helper-root|bundle-create|bundle-verify|bundle-restore|probe|tools|tools-install|embed-status|embed-sync|graph-status|graph-query|graph-refresh|audit-hosts|job-diff|job-drop|job-settle|prune|rotate-log|project-create|archive-project|set-actor|air-decode|room-report|view [--home DIR] [--port N]');
+    console.error('usage: cli.ts init|add-client|rotate-client|import-v1|serve|stop|status|stats|backup|restore|helper-root|bundle-create|bundle-verify|bundle-restore|probe|tools|tools-install|embed-status|embed-sync|graph-status|graph-query|graph-refresh|audit-hosts|job-diff|job-drop|job-settle|issue-update|prune|rotate-log|project-create|archive-project|set-actor|air-decode|room-report|view [--home DIR] [--port N]');
     process.exit(2);
 }

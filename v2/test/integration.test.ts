@@ -98,8 +98,10 @@ test('v1 import keeps ids and token hashes and leaves v1 unchanged', t => {
   put('task', { id: 't1', project_id: 'p1', title: 'Old task', status: 'awaiting_review', owner: 'claude-desktop', version: 7, acceptance: ['ok'], created_at: at });
   put('task', { id: 't2', project_id: 'p1', title: 'Done task', status: 'accepted', version: 3, created_at: at });
   put('decision', { id: 'd1', project_id: 'p1', task_id: 't1', actor_id: 'claude-desktop', summary: 'Keep SQLite', evidence: [{ ref: 'x' }], created_at: at });
-  fs.writeFileSync(path.join(v1Home, 'artifacts', 'abc'), 'evidence');
-  put('artifact', { id: 'a1', project_id: 'p1', actor_id: 'claude-desktop', name: 'log', kind: 'text', sha256: 'abc', bytes: 8, created_at: at });
+  const artifactHash = createHash('sha256').update('evidence').digest('hex');
+  fs.writeFileSync(path.join(v1Home, 'artifacts', artifactHash), 'evidence');
+  put('artifact', { id: 'a1', project_id: 'p1', actor_id: 'claude-desktop', name: 'log', kind: 'text', sha256: artifactHash, bytes: 8, created_at: at });
+  put('artifact', { id: 'invalid', project_id: 'p1', sha256: 'not-a-sha256', created_at: at });
   put('checkpoint', { id: 'c1', project_id: 'p1', actor_id: 'claude-desktop', summary: 'Last state', next_action: 'Review t1', revision: 'deadbeef',
     checks: [{ command: 'npm test', evidence: '10 pass', exit_code: 0 }], artifacts: ['a1'], created_at: at });
   put('message', { id: 'm1', project_id: 'p1', type: 'question', sender_id: 'codex-desktop', recipients: ['claude-desktop'], body: 'Status?', acknowledged_by: [], answered_by: [], created_at: at });
@@ -112,6 +114,8 @@ test('v1 import keeps ids and token hashes and leaves v1 unchanged', t => {
   defer(t, () => store.close());
   const report = importV1(v1Home, store);
   assert.deepEqual(report.counts, { actor: 1, project: 1, task: 2, decision: 1, artifact: 1, checkpoint: 1, message: 2 });
+  assert.equal(report.skipped.artifact, 1);
+  assert.ok(store.db.prepare("SELECT 1 FROM memory_fts WHERE memory_fts MATCH 'SQLite'").get());
   assert.deepEqual(fs.readFileSync(path.join(v1Home, 'commons.sqlite')), before, 'v1 database bytes are unchanged');
 
   const actor = store.authenticate(token);

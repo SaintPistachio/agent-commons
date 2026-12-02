@@ -18,6 +18,8 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
   const helperRoot = path.join(root, 'helper');
   const restoredHome = path.join(root, 'restored-home');
   const restoredHelper = path.join(root, 'restored-helper');
+  const geminiHelperRoot = path.join(root, 'gemini-helper');
+  const restoredGemini = path.join(root, 'restored-gemini');
   const passphrase = 'synthetic backup test passphrase';
   const artifactText = 'Synthetic artifact\n';
   const artifactHash = createHash('sha256').update(artifactText).digest('hex');
@@ -36,6 +38,7 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     for (const lock of ['catalog.lock', 'candidate-attempts.lock', 'revalidation.lock'])
       put(home, 'helpers/antigravity/' + lock, '0');
     put(home, 'automation/example.txt', 'automation fixture\n');
+    put(home, 'automation/viewer-session.dpapi', 'synthetic machine-bound viewer session');
     const commons = new DatabaseSync(path.join(home, 'commons.sqlite'));
     try {
       // Provide the database rows the bundle and job recovery operations consume.
@@ -44,12 +47,13 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
         CREATE TABLE artifacts (sha256 TEXT NOT NULL);
         CREATE TABLE jobs (
           id TEXT PRIMARY KEY, seq INTEGER NOT NULL, route TEXT NOT NULL, status TEXT NOT NULL,
-          error TEXT, created_at TEXT, updated_at TEXT, started_at TEXT, finished_at TEXT
+          error TEXT, created_at TEXT, updated_at TEXT, started_at TEXT, finished_at TEXT,
+          pid INTEGER, options TEXT NOT NULL DEFAULT '{}'
         );
-        INSERT INTO jobs (id, seq, route, status) VALUES
-          ('running-job', 1, 'codex', 'running'),
-          ('queued-job', 2, 'codex', 'queued'),
-          ('completed-job', 3, 'codex', 'completed');
+        INSERT INTO jobs (id, seq, route, status, pid) VALUES
+          ('running-job', 1, 'codex', 'running', 4242),
+          ('queued-job', 2, 'codex', 'queued', NULL),
+          ('completed-job', 3, 'codex', 'completed', NULL);
       `);
       commons.prepare('INSERT INTO artifacts (sha256) VALUES (?)').run(artifactHash);
     } finally {
@@ -65,6 +69,10 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
       ledger.close();
     }
     put(helperLocal, 'evidence/example.txt', 'ledger evidence fixture\n');
+    fs.mkdirSync(path.join(geminiHelperRoot, '.local'), { recursive: true });
+    const gemini = new DatabaseSync(path.join(geminiHelperRoot, '.local', 'usage.sqlite3'));
+    gemini.exec("CREATE TABLE usage (entry TEXT NOT NULL); INSERT INTO usage VALUES ('Gemini fixture');");
+    gemini.close();
 
     const missingOut = path.join(root, 'missing-ledger.acbak.enc');
     await assert.rejects(createBackupBundle({
@@ -73,7 +81,7 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     assert.equal(fs.existsSync(missingOut), false);
 
     const created = await createBackupBundle({
-      home, outFile: path.join(root, 'bundle.acbak.enc'), passphrase, helperRoot, stagingParent,
+      home, outFile: path.join(root, 'bundle.acbak.enc'), passphrase, helperRoot, geminiHelperRoot, stagingParent,
     });
     const verify = (sourceFile = created.file, phrase = passphrase) =>
       verifyBackupBundle({ sourceFile, passphrase: phrase, stagingParent });
@@ -83,11 +91,12 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     assert.equal(verified.manifest.ac_schema, SCHEMA_VERSION);
     assert.equal(verified.manifest.artifact_count, 1);
     assert.equal(verified.manifest.has_helper_ledger, true);
+    assert.equal(verified.manifest.has_gemini_ledger, true);
     assert.equal(JSON.parse(fs.readFileSync(created.metaFile, 'utf8')).sha256, created.sha256);
 
     const restore = (destination: string, helperDestination?: string) => restoreBackupBundle({
       sourceFile: created.file, passphrase, stagingParent,
-      home: destination, helperRoot: helperDestination, schemaVersion: SCHEMA_VERSION,
+      home: destination, helperRoot: helperDestination, geminiHelperRoot: restoredGemini, schemaVersion: SCHEMA_VERSION,
     });
     await assert.rejects(restore(path.join(root, 'no-helper')), { code: 'HELPER_ROOT_REQUIRED' });
     const conflict = 'automation/example.txt';
@@ -105,6 +114,8 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
       [restoredHelper, '.local/usage.sqlite3'],
       [restoredHelper, '.local/evidence/example.txt'],
       [restoredHelper, '.local/.restore.lock'],
+      [restoredGemini, '.local/usage.sqlite3'],
+      [restoredGemini, '.local/.restore.lock'],
     ]) assert.equal(fs.existsSync(path.join(base, relative)), false, relative);
     fs.unlinkSync(path.join(restoredHome, conflict));
 
@@ -118,6 +129,10 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     assert.equal(restored.schema, SCHEMA_VERSION);
     assert.equal(restored.artifacts, 1);
     assert.equal(restored.helperRestored, true);
+    assert.equal(restored.geminiRestored, true);
+    const restoredGeminiLedger = new DatabaseSync(path.join(restoredGemini, '.local', 'usage.sqlite3'), { readOnly: true });
+    try { assert.equal(restoredGeminiLedger.prepare('SELECT entry FROM usage').get()?.entry, 'Gemini fixture'); }
+    finally { restoredGeminiLedger.close(); }
     assert.equal(restored.running, 1);
     assert.equal(restored.queued, 1);
     assert.equal(read(restoredHome, `artifacts/${artifactHash}`), artifactText);
@@ -133,6 +148,9 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
       assert.equal(restoredDb.prepare('SELECT sha256 FROM artifacts').get()?.sha256, artifactHash);
       assert.deepEqual(restoredDb.prepare('SELECT status FROM jobs ORDER BY seq').all().map(row => row.status),
         ['needs_review', 'cancelled', 'completed']);
+      const recovered = restoredDb.prepare("SELECT pid,options FROM jobs WHERE id='running-job'").get()!;
+      assert.equal(recovered.pid, null);
+      assert.equal(JSON.parse(String(recovered.options)).startup_worker.prior_pid, 4242);
     } finally {
       restoredDb.close();
     }
@@ -194,6 +212,12 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     }), { code: 'CREDENTIAL_IN_STANDARD_BACKUP' });
     setError(null);
 
+    put(home, 'automation/other-session.dpapi', 'unexpected credential file');
+    await assert.rejects(createBackupBundle({
+      home, outFile: path.join(root, 'unexpected-session.acbak.tar.gz'), standardArchive: true, helperRoot, stagingParent,
+    }), { code: 'SECRET_PATH_FORBIDDEN' });
+    fs.unlinkSync(path.join(home, 'automation', 'other-session.dpapi'));
+
     const standard = await createBackupBundle({
       home, outFile: path.join(root, 'standard.acbak.tar.gz'), standardArchive: true, helperRoot, stagingParent,
     });
@@ -201,6 +225,9 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     assert.equal(verifyBackupBundle(standardOptions).manifest.encrypted, false);
     assert.equal(JSON.parse(fs.readFileSync(standard.metaFile, 'utf8')).encrypted, false);
     assert.equal(standard.manifest.files.some(entry => entry.path.startsWith('openai-helper/evidence/')), false);
+    assert.ok(standard.manifest.files.some(entry => entry.path === 'automation/example.txt'));
+    assert.ok(!standard.manifest.files.some(entry => entry.path === 'automation/viewer-session.dpapi'));
+    assert.equal(read(home, 'automation/viewer-session.dpapi'), 'synthetic machine-bound viewer session');
     assert.throws(() => verify(standard.file), { code: 'BUNDLE_CORRUPT' });
     const standardHome = path.join(root, 'standard-home');
     const standardHelper = path.join(root, 'standard-helper');
@@ -209,6 +236,14 @@ test('encrypted backup bundles round-trip databases, artifacts, and local files'
     });
     assert.ok(standardResult.helperRestored);
     assert.equal(read(standardHome, `artifacts/${artifactHash}`), artifactText);
+    assert.equal(read(standardHome, 'automation/example.txt'), 'automation fixture\n');
+    assert.ok(!fs.existsSync(path.join(standardHome, 'automation', 'viewer-session.dpapi')));
+    const session = path.join(home, 'automation', 'viewer-session.dpapi');
+    fs.unlinkSync(session);
+    fs.mkdirSync(session);
+    await assert.rejects(createBackupBundle({
+      home, outFile: path.join(root, 'session-directory.acbak.tar.gz'), standardArchive: true, helperRoot, stagingParent,
+    }), { code: 'SECRET_PATH_FORBIDDEN' });
     fs.unlinkSync(standard.metaFile);
     assert.throws(() => verifyBackupBundle(standardOptions), { code: 'METADATA_MISSING' });
     fs.unlinkSync(standard.sha256File);

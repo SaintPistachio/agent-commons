@@ -96,8 +96,10 @@ export async function startServer(home: string, port = DEFAULT_PORT, runnerOptio
   if (fs.existsSync(path.join(home, '.restore.lock'))) throw new Error('A backup restore is in progress for this home');
   const store = new Store(home, serverOptions.workerPolicy);
   // Delegated jobs run inside the service, so they outlive the app that submitted them.
-  const runner = runnerOptions === false ? null : new Runner(store, home, runnerOptions);
   const prober = runnerOptions !== false && serverOptions.probe ? new Prober(store, home, runnerOptions) : null;
+  const runner = runnerOptions === false ? null : new Runner(store, home, prober
+    ? { ...runnerOptions, reprobeAntigravity: () => prober.probe('antigravity') } : runnerOptions);
+  if (prober) store.setAntigravityGroupProbe(() => prober.antigravityBinaryReady());
   let embedder: MemoryEmbedder | null = null;
   if (runnerOptions !== false) {
     try {
@@ -178,12 +180,16 @@ export async function startServer(home: string, port = DEFAULT_PORT, runnerOptio
   runner?.start();
   prober?.start();
   embedder?.start();
+  store.importIssues();
+  const issueTimer = setInterval(() => store.importIssues(), 5000);
+  issueTimer.unref();
   // Closing twice (a shutdown request, then a signal) does the work once.
   const close = () => closing ??= new Promise<void>(resolve => {
     store.wakeWaiters(); // pending air_wait calls answer now instead of holding the shutdown open
     embedder?.stop();
     prober?.stop();
     runner?.stop();
+    clearInterval(issueTimer);
     server.close(() => { store.close(); try { fs.rmSync(path.join(home, 'runtime.json')); } catch {} resolve(); });
     server.closeIdleConnections(); // keep-alive clients would otherwise hold close() open
   });

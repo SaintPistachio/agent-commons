@@ -2,7 +2,7 @@ import { RemoteError } from './client.ts';
 import { errLine, splitLocated } from './air/format.ts';
 
 /** AIR-T tools answer in compact text only: no structuredContent copy of the same payload. */
-const AIR_TOOLS = new Set(['air_tx', 'air_sync', 'air_get', 'air_wait', 'art_put']);
+const AIR_TOOLS = new Set(['air_tx', 'air_sync', 'air_get', 'air_wait', 'art_put', 'air_plan']);
 
 /** The MCP result for a successful tool call. */
 export function toolReply(name: string, result: any) {

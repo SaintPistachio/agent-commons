@@ -5,7 +5,7 @@ import { AIR_PATCH_PRIMER } from './air/primer.ts';
 import { checkWorkerBlock } from './air/worker.ts';
 import type { Active, PlatformAdapter, RunContext } from './adapters/types.ts';
 import { patchWorktreeExecutables, worktreeChangedFiles } from './adapters/shared.ts';
-import { buildContext, redactSecrets, same } from './context.ts';
+import { buildContext, redactSecrets, same, type ContextCoverage } from './context.ts';
 import { applyPatchBlocks, parsePatchBlocks } from './patch.ts';
 import { preflightPatchCheck, resolvePatchCheck, runPatchCheck } from './patch-check.ts';
 import { CommonsError, sha256, type Json } from './store.ts';
@@ -69,23 +69,29 @@ export function launchPatchEdit(job: Json, route: PlatformAdapter, ctx: RunConte
     const dir = path.join(ctx.dir, `patch-turn-${turn}`);
     fs.mkdirSync(dir);
     const refs: string[] = job.options.patch_file_refs ?? [];
+    const coverage: ContextCoverage[] = [];
+    let offset = 0;
     const fileContext = refs.map(ref => {
-      try { return buildContext([ref], { root: worktree, artifact: () => undefined, task: () => undefined }); }
+      let block: string;
+      try { block = buildContext([ref], { root: worktree, artifact: () => undefined, task: () => undefined }, coverage, offset); }
       catch (error) {
-        if (turn > 1 && error instanceof CommonsError && error.code === 'CTX_NOT_FOUND') return `Previously selected context is absent: ${ref}`;
-        throw error;
+        if (turn <= 1 || !(error instanceof CommonsError) || error.code !== 'CTX_NOT_FOUND') throw error;
+        coverage.push({ ref, state: 'omitted', reason: 'File absent when the patch turn was assembled', start: offset, end: offset });
+        block = `Previously selected context is absent: ${ref}`;
       }
+      offset += Buffer.byteLength(block) + 2;
+      return block;
     }).join('\n\n');
     const perFile = Math.max(32, Math.min(2000, Math.floor(12000 / Math.max(1, appliedChanges.size))));
     const previousPatch = [...appliedChanges].map(([file, edits]) => `${file}\n${edits.join('\n').slice(-perFile)}`).join('\n\n');
     const context = [fileContext, feedback, previousPatch && `Applied changes by file (excerpts):\n${previousPatch}`].filter(Boolean).join('\n\n');
-    if (context) ctx.store.recordPatchTurnContext(job, turn, context);
     const prompt = `${AIR_PATCH_PRIMER}\nAC applies your patch and runs the approved check. Return changes relative to the current file excerpts. Do not run checks yourself.\n${context ? `${hooks.fence(context)}\n` : ''}${hooks.prompt}`;
     if (prompt.length > route.capabilities.maxPromptChars) return finish('failed', 'PATCH_EDIT_PROMPT_TOO_LARGE');
     const left = budget === null ? null : micros(budget - spent);
     const options = { ...job.options, patch_turn: turn, ...(left === null ? {} : { max_cost_usd: left }) };
     route.checkBudget?.({ model: job.model, effort: job.effort, promptChars: prompt.length, options,
       input: ctx.options.openaiHelper ? { openaiHelper: ctx.options.openaiHelper } : {}, home: ctx.home });
+    if (context) ctx.store.recordPatchTurnContext(job, turn, context, coverage);
     const attempt: Json = { turn, ...(left === null ? {} : { ceiling_usd: left }) };
     attempts.push(attempt);
     ctx.annotate({ patch_attempts: attempts, patch_state: { phase: 'worker', turn } });

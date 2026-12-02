@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from openai_capabilities.adapters import AdapterError
 from openai_capabilities.cli import main
 from openai_capabilities.ledger import Ledger
 from openai_capabilities.policy import PolicyError, external_request_id_sha256
@@ -59,6 +60,42 @@ class ExternalRequestCorrelationTests(unittest.TestCase):
         if external_id is not None:
             value["external_request_id"] = external_id
         return value
+
+    def test_ac_provider_cutoff_ignores_funding_but_latches_an_actual_billing_refusal(self):
+        self.service.ledger.configure_ac_billing(True)
+        self.adapter.result = {"status": "completed", "api_id": "resp_mock", "usage": {"input_tokens": 10, "output_tokens": 2},
+                               "output": "ok", "service_tier": "default"}
+        job = {"capability": "responses", "model": "gpt-6-luna", "tier": "default",
+               "purpose": {"kind": "coding_assistance", "description": "Test prepaid admission", "deliverable": "Test response"},
+               "max_cost_usd": "1",
+               "payload": {"input": "Test prepaid admission", "max_output_tokens": 128}}
+        self.service.account_preflight = lambda _: self.fail("provider-cutoff invoked the accounting preflight")
+        for record in ({}, {**self.funded, "expires_at": "2020-01-01T00:00:00Z"},
+                       {**self.funded, "allocation_usd": "0"}):
+            with self.service.ledger._db(True) as db:
+                self.service.ledger._save(db, "funding", record)
+            external = {**job, "external_request_id": str(uuid4())}
+            self.assertEqual(self.service.invoke(external, ac_job=True)["status"], "completed")
+        with self.service.ledger._db(True) as db:
+            self.service.ledger._save(db, "funding", {})
+        with self.assertRaises(PolicyError):
+            self.service.invoke({**job, "external_request_id": str(uuid4())})
+        self.adapter.error = AdapterError("rate_limit_exceeded", "temporary", http_status=429)
+        self.service.invoke({**job, "external_request_id": str(uuid4())}, ac_job=True)
+        self.assertIsNone(self.service.credits(ac_job=True)["ac_billing"]["blocker"])
+        self.adapter.error = AdapterError("insufficient_quota", "billing refusal", http_status=429)
+        refused = {**job, "external_request_id": str(uuid4())}
+        outcome = self.service.invoke(refused, ac_job=True)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(self.service.ledger.get_job(outcome["job_id"])["actual_microusd"], 0)
+        reopened = Ledger(self.service.ledger.path, self.policy)
+        self.assertEqual(reopened.ac_billing()["blocker"], "insufficient_quota")
+        calls = len(self.adapter.calls)
+        with self.assertRaisesRegex(PolicyError, "paused"):
+            self.service.invoke({**job, "external_request_id": str(uuid4())}, ac_job=True)
+        reopened.configure_ac_billing(True)
+        self.assertEqual(self.service.invoke(refused, ac_job=True)["status"], "failed")
+        self.assertEqual(len(self.adapter.calls), calls)
 
     def test_same_external_id_returns_recorded_result_without_a_second_provider_call(self):
         operation_id = str(uuid4())

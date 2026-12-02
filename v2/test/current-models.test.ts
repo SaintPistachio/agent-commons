@@ -352,13 +352,13 @@ test('j109 regressions: dated snapshots, flagged/retired active exclusions, infe
   assert.equal(catalogWithFlagged.find(c => c.model === 'gpt-6.2-sol')?.routable, true);
   assert.equal(catalogWithFlagged.find(c => c.model === 'gpt-6.2-sol')?.superseded_by, undefined);
 
-  // 3. Inferred selection (e.g. security -> deep/high) resolves the same profile pair in route=auto and submit.
+  // 3. Inferred selection (e.g. security -> deep/med) resolves the same profile pair in route=auto and submit.
   f.store.recordDiscovery('openai-api', [
     { model: 'gpt-6.1-sol', family: 'sol', efforts: ['medium', 'high'], state: 'verified', source: 'registry' },
     { model: 'gpt-6.2-sol', family: 'sol', efforts: ['medium', 'high'], state: 'verified', source: 'registry' },
     { model: 'gpt-6.2-astra', family: 'astra', efforts: ['high', 'max'], state: 'verified', source: 'registry' },
   ]);
-  // Pin code/med to superseded gpt-6.1-sol while deep/high stays current gpt-6.2-sol -> risk prompt ("security") MUST succeed!
+  // Pin code/med to superseded gpt-6.1-sol while deep/med stays current gpt-6.2-sol -> risk prompt ("security") MUST succeed!
   f.store.pinProfile('openai-api', 'code', 'med', 'gpt-6.1-sol');
   const riskJob = f.store.call(f.actor, 'job_submit', {
     project_id: f.project.id, route: 'auto', cost: 'paid',
@@ -367,9 +367,9 @@ test('j109 regressions: dated snapshots, flagged/retired active exclusions, infe
   }).job;
   assert.equal(riskJob.route, 'openai-api');
   assert.equal(riskJob.model, 'gpt-6.2-sol');
-  // Reverse: code/med current, deep/high pinned to superseded gpt-6.1-sol -> risk prompt MUST skip api:superseded!
+  // Reverse: code/med current, deep/med pinned to superseded gpt-6.1-sol -> risk prompt MUST skip api:superseded!
   f.store.pinProfile('openai-api', 'code', 'med', undefined, true);
-  f.store.pinProfile('openai-api', 'deep', 'high', 'gpt-6.1-sol');
+  f.store.pinProfile('openai-api', 'deep', 'med', 'gpt-6.1-sol');
   assert.throws(() => f.store.call(f.actor, 'job_submit', {
     project_id: f.project.id, route: 'auto', cost: 'paid',
     max_cost_usd: '0.25', purpose: 'Security audit', deliverable: 'Findings',

@@ -6,7 +6,8 @@ off-drive backup, then tells the operator about problems with a Windows notifica
 
 .DESCRIPTION
 Run every 15 minutes and at logon by the AgentCommons-Watchdog scheduled task (Register-AcAutomation.ps1). Checks:
-  service   GET <Url>/health answers "ready" within 5 seconds, and the AgentCommonsV2 task is running
+  service   GET <Url>/health answers "ready", and the AgentCommonsV2 task is running. If Windows may still be
+            starting the task, retry a failed health check for up to 60 seconds before reporting an outage.
   tasks     each AgentCommons-* task's last result is success (or still running), and the backup and tool sync
             tasks ran recently (26 hours and 2 hours); the date-check tasks only count once they have run
   backup    the newest automatic database backup in <Destination> is under 26 hours old
@@ -30,16 +31,84 @@ param(
   [ValidateRange(1, 168)][int]$HoldHours = 1,
   [ValidateRange(1, 720)][int]$UsageHours = 24,
   [ValidateRange(1, 30)][int]$ResetExpiryDays = 3,
+  [ValidateRange(0, 60)][int]$ServiceStartupGraceSeconds = 60,
   [switch]$NoToast,
   [int]$RepeatHours = 6
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Ac-BackupCommon.ps1')
 $DataRoot = Resolve-AcDataRoot $PSScriptRoot $DataRoot
-$now = Get-Date
 $stateFile = Join-Path $DataRoot 'health.json'
 $found = [ordered]@{}
+$issueChecks = [ordered]@{}
 function Add-Problem([string]$id, [string]$text) { $found[$id] = $text }
+
+function Get-AcServiceTask([switch]$CheckLastRun) {
+  try {
+    $task = Get-ScheduledTask -TaskName 'AgentCommonsV2' -TaskPath '\' -ErrorAction Stop
+  } catch {
+    $state = if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'Missing' } else { 'Unknown' }
+    return @{ State = $state; LastRunTime = $null }
+  }
+  if (-not $task) { return @{ State = 'Unknown'; LastRunTime = $null } }
+  $lastRun = if ($CheckLastRun -and $task.State -eq 'Running') {
+    try { ($task | Get-ScheduledTaskInfo -ErrorAction Stop).LastRunTime } catch { $null }
+  }
+  return @{ State = [string]$task.State; LastRunTime = $lastRun }
+}
+
+function Read-AcServiceHealth([System.Net.Http.HttpClient]$Client, [string]$HealthUrl, [timespan]$Timeout) {
+  $cancel = [System.Threading.CancellationTokenSource]::new($Timeout)
+  try {
+    $health = $Client.GetStringAsync($HealthUrl, $cancel.Token).GetAwaiter().GetResult() | ConvertFrom-Json
+    $problem = if ($health.status -ne 'ready') { "/health answered status '$($health.status)'" }
+    return @{ Health = $health; Problem = $problem }
+  } catch {
+    return @{ Health = $null; Problem = "the service did not answer /health ($($_.Exception.GetBaseException().Message))" }
+  } finally {
+    $cancel.Dispose()
+  }
+}
+
+$healthClient = [System.Net.Http.HttpClient]::new()
+try {
+  $healthUrl = "$Url/health"
+  $probeTimeout = [timespan]::FromSeconds(5)
+  $probe = Read-AcServiceHealth -Client $healthClient -HealthUrl $healthUrl -Timeout $probeTimeout
+  if ($probe.Problem -and $ServiceStartupGraceSeconds -gt 0) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $grace = [timespan]::FromSeconds($ServiceStartupGraceSeconds)
+    $serviceTask = Get-AcServiceTask -CheckLastRun
+    $lastRun = $serviceTask.LastRunTime
+    $hasRunForGracePeriod = $lastRun.Year -gt 2001 -and ([datetime]::UtcNow - $lastRun.ToUniversalTime()) -ge $grace
+    if ($serviceTask.State -notin 'Missing', 'Disabled' -and -not $hasRunForGracePeriod) {
+      "$((Get-Date).ToString('s')) waiting for Agent Commons health (task state: $($serviceTask.State), up to $ServiceStartupGraceSeconds seconds)"
+      while ($probe.Problem) {
+        $remaining = $grace - $clock.Elapsed
+        # Leave time for a last probe near the deadline, even when less than two seconds remain.
+        if ($remaining.TotalMilliseconds -le 250) {
+          if ($remaining -gt [timespan]::Zero) { Start-Sleep -Duration $remaining }
+          break
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(2000, $remaining.TotalMilliseconds - 250))
+        $remaining = $grace - $clock.Elapsed
+        if ($remaining -le [timespan]::Zero) { break }
+        $timeout = if ($remaining -lt $probeTimeout) { $remaining } else { $probeTimeout }
+        $probe = Read-AcServiceHealth -Client $healthClient -HealthUrl $healthUrl -Timeout $timeout
+      }
+    }
+  }
+} finally {
+  $healthClient.Dispose()
+}
+$now = Get-Date
+if ($probe.Problem) { Add-Problem 'service' $probe.Problem }
+$issueChecks['service'] = $found.Contains('service')
+# Stuck jobs: an uncertain outcome waits for a person (never replayed), so say so instead of letting it sit.
+if ([int]$probe.Health.needs_review_jobs -gt 0) {
+  Add-Problem 'needs-review' "$($probe.Health.needs_review_jobs) job(s) need review; check each with its platform, then node v2/src/cli.ts job-settle"
+}
+
 try {
   $config = Read-AcBackupConfig $DataRoot
   $Destination = Get-AcBackupPath $config 'offDriveDestination' $Destination '' $DataRoot
@@ -55,14 +124,6 @@ try {
 } catch {
   Add-Problem 'backup-config' "Could not read backup settings: $($_.Exception.Message)"
 }
-
-# Service
-try {
-  $health = Invoke-RestMethod "$Url/health" -TimeoutSec 5
-  if ($health.status -ne 'ready') { Add-Problem 'service' "/health answered status '$($health.status)'" }
-  # Stuck jobs: an uncertain outcome waits for a person (never replayed), so say so instead of letting it sit.
-  if ([int]$health.needs_review_jobs -gt 0) { Add-Problem 'needs-review' "$($health.needs_review_jobs) job(s) need review; check each with its platform, then node v2/src/cli.ts job-settle" }
-} catch { Add-Problem 'service' "the service did not answer /health ($($_.Exception.Message))" }
 
 # Usage readings: a route whose newest reading is over -UsageHours old routes on stale numbers (Claude and Codex
 # readings change only when someone enters them or a job reports back). Read-only.
@@ -150,7 +211,7 @@ console.log(JSON.stringify(rows));
     }
   } catch { Add-Problem 'api-hold' "could not read the API helper ledger ($($_.Exception.Message))" }
 
-  # Recorded prepaid grants: the helper pauses new API jobs once a recorded grant expires, until AJ's newest Credit
+  # Recorded prepaid grants: the helper pauses new API jobs once a recorded grant expires, until the latest Credit
   # grants page is recorded (the OpenAI monthly grant renews on the 18th). Read-only: reads settings.funding.
   $grantQuery = @'
 const { DatabaseSync } = require('node:sqlite');
@@ -173,7 +234,7 @@ console.log(JSON.stringify(out));
     foreach ($g in @($grants)) {
       $when = ([datetime]::Parse($g.expires, [Globalization.CultureInfo]::InvariantCulture)).ToLocalTime().ToString('g')
       if ($g.expired) {
-        Add-Problem 'api-grant-expired' ("a recorded OpenAI API grant (`${0} at last reading) expired {1}; API jobs are paused until AJ shares the current Credit grants page and it is recorded with refresh-funding" -f $g.balance, $when)
+        Add-Problem 'api-grant-expired' ("a recorded OpenAI API grant (`${0} at last reading) expired {1}; API jobs are paused until the current Credit grants page is recorded with refresh-funding" -f $g.balance, $when)
       } else {
         Add-Problem 'api-grant-expiry' ("a recorded OpenAI API grant (`${0} at last reading) expires {1}; route spare work to the API before then, and record the renewed grant after it" -f $g.balance, $when)
       }
@@ -205,9 +266,10 @@ if ($selection -and $selection.root) {
     } catch { Add-Problem 'gemini-funding' "Could not read Gemini helper status ($($_.Exception.Message))" }
   }
 }
-$serviceTask = Get-ScheduledTask -TaskName 'AgentCommonsV2' -ErrorAction SilentlyContinue
-if (-not $serviceTask) { Add-Problem 'service-task' 'the AgentCommonsV2 scheduled task is missing' }
-elseif ($serviceTask.State -ne 'Running') { Add-Problem 'service-task' "the AgentCommonsV2 task is $($serviceTask.State), not running" }
+$serviceTask = Get-AcServiceTask
+if ($serviceTask.State -eq 'Missing') { Add-Problem 'service-task' 'the AgentCommonsV2 scheduled task is missing' }
+elseif ($serviceTask.State -notin 'Running', 'Unknown') { Add-Problem 'service-task' "the AgentCommonsV2 task is $($serviceTask.State), not running" }
+if ($serviceTask.State -ne 'Unknown') { $issueChecks['service-task'] = $found.Contains('service-task') }
 
 # Previous state: each problem's first-seen time and last notification, and when a never-run task was first seen.
 $previous = @{}; $firstSeen = @{}
@@ -258,7 +320,12 @@ if ($Destination) {
       if (-not $newest) { Add-Problem 'backup' "no automatic database backup in $Destination" }
       elseif ($newest.LastWriteTimeUtc -lt $now.ToUniversalTime().AddHours(-26)) { Add-Problem 'backup' ("the newest database backup is from {0:g}" -f $newest.LastWriteTime) }
     }
-  } catch { Add-Problem 'backup' "Could not inspect off-drive backups: $($_.Exception.Message)" }
+    $issueChecks['backup'] = $found.Contains('backup')
+    $issueChecks['backup-inspection'] = $false
+  } catch {
+    $issueChecks['backup-inspection'] = $true
+    Add-Problem 'backup' "Could not inspect off-drive backups: $($_.Exception.Message)"
+  }
   # The task's result code does not survive the conhost/pwsh wrapper, so read the backup's own log: a run whose
   # last status line is "failed: ..." is reported now, not only when a backup later ages past 26 hours. With a cloud
   # destination a run ends at "cloud ok", so "off-drive ok" alone does not clear an earlier failure.
@@ -280,7 +347,12 @@ if ($CloudDestination) {
     $archiveMode = Get-AcCloudArchiveMode $config
     $cloudProblem = Get-AcCloudBackupProblem $CloudDestination (Get-AcCloudKeyPath $DataRoot) $now $recoveryKeyFile $archiveMode
     if ($cloudProblem) { Add-Problem 'cloud-backup' $cloudProblem }
-  } catch { Add-Problem 'cloud-backup' "Could not inspect cloud backups: $($_.Exception.Message)" }
+    $issueChecks['cloud-backup'] = $found.Contains('cloud-backup')
+    $issueChecks['cloud-backup-inspection'] = $false
+  } catch {
+    $issueChecks['cloud-backup-inspection'] = $true
+    Add-Problem 'cloud-backup' "Could not inspect cloud backups: $($_.Exception.Message)"
+  }
 }
 
 $iso = { param($d) $d.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
@@ -294,6 +366,9 @@ foreach ($id in $found.Keys) {
   $problems += [ordered]@{ id = $id; text = $found[$id]; since = $since; notified_at = $notified }
 }
 $cleared = $previous.Count -gt 0 -and $found.Count -eq 0
+
+try { Write-AcIssueJournal $DataRoot 'watchdog' $now ([guid]::NewGuid().ToString('N')) $issueChecks }
+catch { Write-Warning "Could not record the watchdog checks for Agent Commons Issues: $($_.Exception.Message)" }
 
 function Send-Toast([string]$title, [string]$body) {
   if ($NoToast) { return $false }

@@ -123,41 +123,50 @@ test('old observations and passed resets read as unknown; older deliveries do no
 
 test('a review at medium effort runs at the nearest validated effort above it (high), recorded on the job', async t => {
   const f = fixture(t);
-  f.store.recordUsage('antigravity', observations(), 'operator');
+  f.store.recordUsage('antigravity', observations(80, 97, 94), 'operator');
   const job = f.submit('review at medium effort', { effort: 'medium' });
   f.start();
   const done = await f.until(job.id);
   assert.equal(done.status, 'completed', done.error);
   const args = f.args(job.id);
   assert.equal(args[args.indexOf('-Effort') + 1], 'high');
-  assert.equal(args[args.indexOf('-ModelFamily') + 1], 'claude-opus-5-5');
+  assert.equal(args[args.indexOf('-ModelFamily') + 1], 'gemini-4-neon');
   assert.deepEqual(done.options.ag_effort_fit, { requested: 'medium', used: 'high', reason: 'no validated review model at medium' });
 });
 
-test('without consumption evidence, exhausted Gemini allowance still closes seed-dependent Argon', async t => {
+test('closed Gemini quota permits Opus only after confirmed direct Claude exhaustion', async t => {
   const f = fixture(t);
-  f.store.recordUsage('antigravity', observations(), 'operator');
+  f.store.recordUsage('antigravity', observations(0, 97, 0), 'operator');
   const job = f.submit('review with scarce Gemini allowance');
+  const blockedExplicit = f.submit('explicit Claude disallowed', { model: 'claude-opus-5-5-high' });
   f.start();
-  const done = await f.until(job.id);
+  const first = await f.until(job.id);
+  assert.equal(first.error, 'AG_NO_OPEN_POOL');
+  assert.match((await f.until(blockedExplicit.id)).error, /reserved for direct Claude quota exhaustion/);
+
+  f.store.recordUsage('claude', [{ pool: 'default', window: 'weekly', remaining_percent: 0,
+    resets_at: new Date(Date.now() + 3600000).toISOString() }], 'operator');
+  const backup = f.submit('use the Claude fallback');
+  const done = await f.until(backup.id);
   assert.equal(done.status, 'completed', done.error);
-  const args = f.args(job.id);
+  const args = f.args(backup.id);
   assert.equal(args[args.indexOf('-ModelFamily') + 1], 'claude-opus-5-5');
   assert.equal(done.options.ag_steer.family, 'claude-opus-5-5');
   assert.deepEqual(done.options.ag_steer.pools, ['Claude and GPT models']);
 });
 
-test('without observations the adapter leaves selection to the helper', async t => {
+test('without observations the adapter still pins a Google model', async t => {
   const f = fixture(t);
   const job = f.submit('helper decides');
   f.start();
   const done = await f.until(job.id);
   assert.equal(done.status, 'completed', done.error);
-  assert.equal(f.args(job.id).includes('-ModelFamily'), false);
-  assert.equal(done.options.ag_steer, undefined);
+  assert.ok(f.args(job.id).includes('-ModelFamily'));
+  assert.match(done.options.ag_steer.family, /^gemini-/);
+  assert.match(done.options.ag_steer.reason, /unknown quota/);
 });
 
-test('stale observations do not steer or pretend that allowance refilled', async t => {
+test('stale observations allow Google without assuming open quota', async t => {
   const f = fixture(t);
   f.store.recordUsage('antigravity', observations(0, 0, 0).map(row => ({
     ...row, observed_at: new Date(Date.now() - 7 * 3600000).toISOString(),
@@ -166,7 +175,8 @@ test('stale observations do not steer or pretend that allowance refilled', async
   f.start();
   const done = await f.until(job.id);
   assert.equal(done.status, 'completed', done.error);
-  assert.equal(f.args(job.id).includes('-ModelFamily'), false);
+  assert.match(done.options.ag_steer.family, /^gemini-/);
+  assert.match(done.options.ag_steer.reason, /unknown quota/);
 });
 
 test('all closed families fail before spawning a helper', async t => {

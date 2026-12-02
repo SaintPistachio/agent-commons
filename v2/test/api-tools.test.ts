@@ -123,6 +123,25 @@ test('project tools keep the ctx= file rules: no escapes, secrets, binaries or c
   })();
 });
 
+test('project directory pages keep names and the next offset within the result limit', async t => {
+  const f = fixture(t);
+  const directory = path.join(f.root, 'wide');
+  fs.mkdirSync(directory);
+  for (let i = 0; i < 140; i++) {
+    const filename = `${String(i).padStart(3, '0')}-${'x'.repeat(150)}.txt`;
+    fs.writeFileSync(path.join(directory, filename), '');
+  }
+  const host = projectTools(f.root, [f.home]);
+  const first = await host.call('list_dir', '{"path":"wide","offset":null}');
+  const offset = Number(/next offset (\d+)/.exec(first)?.[1]);
+  assert.ok(offset > 0 && offset < 140);
+  assert.doesNotMatch(first, /139-xxx/);
+  const second = await host.call('list_dir', JSON.stringify({ path: 'wide', offset }));
+  assert.match(second, new RegExp(`^wide/\\n${String(offset).padStart(3, '0')}-xxx`));
+  assert.match(second, /139-xxx/);
+  assert.doesNotMatch(second, /next offset/);
+});
+
 test('budget: a turn with less than one cent left is not attempted', async t => {
   const f = fixture(t);
   f.script([{ calls: [{ name: 'list_dir', arguments: '{"path":"."}' }], cost: '0.045000' }, { text: 'never' }]);
@@ -250,22 +269,72 @@ test('after a restart, reconcile looks up each unsettled turn and never resumes'
   assert.deepEqual(f.calls().map(c => [c.command, c.id]), [['lookup', turns[1].request_id]]);
 });
 
-test('submit rules: max_turns, edit tool sets refused on the API route, route=auto only with paid spend fields', t => {
+test('submit rules distinguish paid tools and qualified subscription tools', t => {
   const f = fixture(t, { manifest: true });
   for (const id of ['claude', 'codex', 'openai-api', 'antigravity']) f.store.recordProbe(adapter(id)!.capabilities, { state: 'verified' });
   assert.throws(() => f.submit('x', { max_turns: 21 }), /max_turns must be 1-20/);
   assert.throws(() => f.call('job_submit', { project_id: f.project.id, prompt: 'x', operation_id: randomUUID(), ...API, max_turns: 3 }), /max_turns needs tools/);
   assert.throws(() => jobToolset(loadManifest(f.home), 'fake', 'openai-api', 'edit'), /TOOLSET_EDIT_NOT_APPROVED|not approved on openai-api/);
-  assert.throws(() => f.call('job_submit', { project_id: f.project.id, prompt: 'x', operation_id: randomUUID(), route: 'codex', tools: 'project' }), /runs only on openai-api/);
+  assert.throws(() => f.call('job_submit', { project_id: f.project.id, prompt: 'x', operation_id: randomUUID(), route: 'codex', tools: 'project' }),
+    /runs only on openai-api, antigravity, gemini-api/);
   assert.throws(() => f.call('job_submit', { project_id: f.project.id, prompt: 'x', operation_id: randomUUID(), route: 'auto', tools: 'project' }), /NO_ELIGIBLE_ROUTE|no route can take/);
   const auto = f.call('job_submit', { project_id: f.project.id, prompt: 'x', operation_id: randomUUID(), route: 'auto', cost: 'paid', tools: 'project',
     max_cost_usd: '0.1', purpose: 'p', deliverable: 'd' }).job;
   assert.equal(auto.route, 'openai-api');
+  f.store.recordProbe(adapter('antigravity')!.capabilities, { state: 'verified', binary: { source: 'acp', path: process.execPath, version: 'fixture' } });
+  const subscription = f.call('job_submit', { project_id: f.project.id, prompt: 'x', operation_id: randomUUID(), route: 'auto', cost: 'sub', tools: 'project' }).job;
+  assert.equal(subscription.route, 'antigravity');
+});
+
+test('queue diagnostics track gate changes and stop accruing on claim or cancellation', t => {
+  const f = fixture(t);
+  const queued = f.submit('queue diagnostics');
+  assert.equal(f.store.claimQueuedJob({}, 0), null);
+  const first = f.store.jobRecord(queued.id)!.options.queue_wait;
+  assert.equal(first.reason, 'global_limit');
+  assert.equal(f.store.claimQueuedJob({}, 0), null);
+  assert.deepEqual(f.store.jobRecord(queued.id)!.options.queue_wait, first);
+  f.store.recordProbe(adapter('openai-api')!.capabilities, { state: 'verified' });
+  f.store.annotateJob(queued.id, { auto: { picked: 'openai-api' } });
+  f.store.db.prepare("UPDATE platform_state SET last_update_result='running',cooldown_until=? WHERE adapter_id='openai-api'")
+    .run(new Date(Date.now() + 60000).toISOString());
+  assert.equal(f.store.claimQueuedJob({ 'openai-api': 1 }, 2), null);
+  assert.equal(f.store.jobRecord(queued.id)!.options.queue_wait.reason, 'route_update');
+  f.store.db.prepare("UPDATE platform_state SET last_update_result=NULL WHERE adapter_id='openai-api'").run();
+  assert.equal(f.store.claimQueuedJob({ 'openai-api': 1 }, 2), null);
+  assert.equal(f.store.jobRecord(queued.id)!.options.queue_wait.reason, 'route_cooldown');
+  f.store.db.prepare("UPDATE platform_state SET cooldown_until=NULL WHERE adapter_id='openai-api'").run();
+  assert.equal(f.store.claimQueuedJob({}, 2), null);
+  const second = f.store.jobRecord(queued.id)!.options.queue_wait;
+  assert.equal(second.reason, 'route_limit');
+  assert.ok(second.elapsed_ms.global_limit >= 0);
+  assert.equal(f.store.claimQueuedJob({ 'openai-api': 1 }, 2)?.id, queued.id);
+  const claimed = f.store.jobRecord(queued.id)!.options.queue_wait;
+  assert.equal(claimed.reason, null);
+  assert.ok(claimed.elapsed_ms.route_limit >= 0);
+  assert.ok(claimed.elapsed_ms.route_update >= 0 && claimed.elapsed_ms.route_cooldown >= 0);
+  const cancelled = f.submit('cancel diagnostic');
+  assert.equal(f.store.claimQueuedJob({}, 0), null);
+  f.call('job_cancel', { job_id: cancelled.id, operation_id: randomUUID() });
+  const cancelledWait = f.store.jobRecord(cancelled.id)!.options.queue_wait;
+  assert.equal(cancelledWait.reason, null);
+  assert.ok(cancelledWait.elapsed_ms.global_limit >= 0);
+  const interrupted = f.submit('interrupted observation');
+  assert.equal(f.store.claimQueuedJob({}, 0), null);
+  const original = f.store.jobRecord(interrupted.id)!.options.queue_wait;
+  const resumed = new Store(f.home);
+  try {
+    assert.equal(resumed.claimQueuedJob({}, 0), null);
+    const observed = resumed.jobRecord(interrupted.id)!.options.queue_wait;
+    assert.notEqual(observed.observer, original.observer);
+    assert.equal(observed.reason, original.reason);
+    assert.deepEqual(observed.elapsed_ms, {});
+  } finally { resumed.close(); }
 });
 
 test('discovery: air_get tools lists tool sets as K lines and resolves tools:<set>, built-in without a manifest', t => {
   const plain = fixture(t);
-  assert.match(plain.store.op_air_get(plain.actor, { handles: 'tools:project' }).air as string, /^@air1 get n=1\nK project server=builtin routes=openai-api advice=read_file,grep,list_dir edit=- max=8 sha=[0-9a-f]{12}/);
+  assert.match(plain.store.op_air_get(plain.actor, { handles: 'tools:project' }).air as string, /^@air1 get n=1\nK project server=builtin routes=openai-api,antigravity,gemini-api advice=read_file,grep,list_dir edit=- max=8 sha=[0-9a-f]{12}/);
   const f = fixture(t, { manifest: true });
   const all = f.store.op_air_get(f.actor, { handles: 'tools' }).air as string;
   assert.match(all, /toolsets=2/);

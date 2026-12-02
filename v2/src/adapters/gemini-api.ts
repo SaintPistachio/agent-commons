@@ -1,11 +1,12 @@
 /**
- * gemini-api: one generateContent request through the Gemini credit helper (tools/gemini-capabilities), which alone
+ * Gemini requests go through the Gemini credit helper (tools/gemini-capabilities), which alone
  * admits, reserves and accounts for recorded Google promotional and purchased credit.
  * This adapter keeps no ledger of its own and never retries.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import type { Json } from '../store.ts';
 import { fail } from '../errors.ts';
 import { text } from '../validate.ts';
@@ -13,8 +14,10 @@ import { profileGrid, type Active, type PlatformAdapter, type ProbeContext, type
   type ReconcileContext, type RunnerOptions, type UsageSnapshot } from './types.ts';
 import { hashFile, helperCall, helperEnv, killTree, openOutputs } from './shared.ts';
 import { defaultOpenAIHelperRoot } from './openai-models.ts';
-import { openAICreditUsage } from './openai-credits.ts';
+import { openAICreditUsage, providerCutoffUsage } from './openai-credits.ts';
 import { metadataFamily, supersededBy } from './inventory.ts';
+import { projectTools, type ToolHost } from '../api-tools.ts';
+import { fenceUntrustedData } from '../context.ts';
 
 export function defaultGeminiHelperRoot(home?: string, env: NodeJS.ProcessEnv = process.env): string {
   const override = env.AGENT_COMMONS_GEMINI_HELPER_ROOT?.trim();
@@ -97,24 +100,33 @@ function launch(job: Json, ctx: RunContext): void {
   const helper = helperFor(ctx);
   if (!helper) return ctx.finish('failed', { error: 'ROUTE_EXECUTABLE_NOT_FOUND' });
   const o = job.options ?? {};
+  const host = o.toolset?.builtin === 'project' ? projectTools(ctx.prepareWorkdir(), [ctx.home]) : undefined;
   const request = { job_id: job.id, model: job.model, prompt: job.prompt, max_cost_usd: o.max_cost_usd,
-    max_output_tokens: o.max_output_tokens, purpose: o.purpose, deliverable: o.deliverable, timeout_ms: job.timeout_ms };
+    max_output_tokens: o.max_output_tokens, purpose: o.purpose, deliverable: o.deliverable, timeout_ms: job.timeout_ms,
+    ...(host ? { max_turns: o.max_turns ?? 3, project_tools: host.tools.map(({ name, description, parameters }) =>
+      ({ name, description, parametersJsonSchema: parameters })) } : {}) };
   const requestFile = path.join(ctx.dir, 'request.json');
   fs.writeFileSync(requestFile, JSON.stringify(request, null, 2));
-  ctx.store.updateJob(job.id, { workdir: helper.cwd ?? null });
+  if (!host) ctx.store.updateJob(job.id, { workdir: helper.cwd ?? null });
   const [stdout, stderr] = openOutputs(ctx.dir);
   const timer = setTimeout(() => { const a = ctx.active(); if (a && !a.reason) { a.reason = 'TIMEOUT'; if (a.child?.pid) killTree(a.child.pid); } }, job.timeout_ms);
   const active: Active = { timer };
   ctx.track(active);
   let child: ChildProcess;
   try {
-    child = spawn(helper.file, [...(helper.prefix ?? []), 'invoke', '--request', requestFile],
-      { cwd: helper.cwd, env: helperEnv(), stdio: ['ignore', stdout, stderr], windowsHide: true, detached: process.platform !== 'win32' });
+    child = spawn(helper.file, [...(helper.prefix ?? []), 'invoke', '--request', requestFile, '--ac-job', ...(host ? ['--project-tools-stdio'] : [])],
+      { cwd: helper.cwd, env: helperEnv(), stdio: host ? ['pipe', 'pipe', stderr] : ['ignore', stdout, stderr],
+        windowsHide: true, detached: process.platform !== 'win32' });
   } catch (error) {
     fs.closeSync(stdout); fs.closeSync(stderr); clearTimeout(timer);
     return ctx.finish('failed', { error: 'SPAWN_FAILED_BEFORE_SUBMISSION: ' + String((error as Error).message).slice(0, 300) });
   }
   active.child = child;
+  if (child.pid) {
+    ctx.markPhase?.('worker_started_at');
+    ctx.markPhase?.('worker_handoff_at');
+  }
+  if (host) relayProjectCalls(child, host, stdout, active, job.id);
   child.on('error', error => { if (!active.reason) active.reason = 'SPAWN_FAILED: ' + error.message; });
   child.on('close', code => {
     clearTimeout(timer); fs.closeSync(stdout); fs.closeSync(stderr);
@@ -126,10 +138,50 @@ function launch(job: Json, ctx: RunContext): void {
   ctx.store.updateJob(job.id, { pid: child.pid ?? null });
 }
 
+function relayProjectCalls(child: ChildProcess, host: ToolHost, output: number, active: Active, jobId: string): void {
+  const stdin = child.stdin!;
+  const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+  let pending = false;
+  let finished = false;
+  const failExchange = () => {
+    if (active.reason || finished) return;
+    active.reason = 'PROJECT_TOOL_EXCHANGE_INVALID';
+    if (child.pid) killTree(child.pid);
+  };
+  stdin.on('error', failExchange);
+  lines.on('line', line => {
+    if (active.reason || finished) return;
+    let message: Json;
+    try { message = JSON.parse(line); } catch { return failExchange(); }
+    if (!message || typeof message !== 'object' || Array.isArray(message) || pending) return failExchange();
+    if (message.project_call) {
+      const { name, arguments: args } = message.project_call;
+      if (!host.tools.some(tool => tool.name === name) || !args || typeof args !== 'object' || Array.isArray(args))
+        return failExchange();
+      pending = true;
+      void host.call(name, JSON.stringify(args)).then(result => {
+        pending = false;
+        if (!active.reason && !finished && !stdin.destroyed)
+          stdin.write(JSON.stringify({ result: fenceUntrustedData(result) }) + '\n');
+      }).catch(failExchange);
+      return;
+    }
+    if (!['completed', 'blocked', 'failed', 'uncertain', 'error'].includes(message.status) ||
+        (['completed', 'failed', 'uncertain'].includes(message.status) && message.job_id !== jobId)) return failExchange();
+    try { fs.writeFileSync(output, line); } catch { return failExchange(); }
+    finished = true;
+    stdin.end();
+  });
+}
+
+function servedModel(result: Json | null): string | null {
+  return typeof result?.served_model === 'string' ? result.served_model.trim().replace(/^models\//, '') || null : null;
+}
+
 function complete(ctx: RunContext, code: number | null, reason?: string): void {
   let reply: Json | null = null;
   try { reply = JSON.parse(fs.readFileSync(path.join(ctx.dir, 'stdout.json'), 'utf8')); } catch { /* handled below */ }
-  const recorded = { exit_code: code, cost_usd: reply?.cost_usd ?? null, reported_model: typeof reply?.model === 'string' ? reply.model : null,
+  const recorded = { exit_code: code, cost_usd: reply?.cost_usd ?? null, reported_model: servedModel(reply),
     ...usageFields(reply?.usage) };
   if (reply?.status === 'completed' && typeof reply.text === 'string') {
     const error = resultError(reply);
@@ -138,7 +190,9 @@ function complete(ctx: RunContext, code: number | null, reason?: string): void {
   }
   // Refused by the helper or by a clear provider refusal: nothing was processed, nothing was spent.
   if (reply?.status === 'blocked') return ctx.finish('failed', { ...recorded, error: `HELPER_BLOCKED: ${String(reply.error_code ?? 'unknown')}` });
+  if (reply?.status === 'failed') return ctx.finish('failed', { ...recorded, error: `HELPER_FAILED: ${String(reply.error_code ?? 'unknown')}` });
   // Anything else (uncertain, a kill mid-request, unreadable output) may have reached the provider.
+  if (typeof reply?.known_cost_usd === 'string') ctx.annotate({ known_project_turn_cost_usd: reply.known_cost_usd });
   ctx.finish('needs_review', { ...recorded, error: `${reason ?? 'HELPER_OUTCOME_UNCLEAR'}: helper status ${reply?.status ?? 'unknown'}; reservation held until settled by hand` });
 }
 
@@ -152,7 +206,9 @@ function resultError(result: Json): string | null {
 function usageFields(usage?: Json | null) {
   const count = (v: unknown) => Number.isInteger(v) && (v as number) >= 0 ? v as number : null;
   const output = count(usage?.candidatesTokenCount), thoughts = count(usage?.thoughtsTokenCount);
-  return { tokens_in: count(usage?.promptTokenCount),
+  const input = count(usage?.promptTokenCount), cached = count(usage?.cachedContentTokenCount);
+  return { tokens_in: input, usage_detail: { cached_input: cached,
+    uncached_input: input != null && cached != null && cached <= input ? input - cached : null, reasoning: thoughts, output_excluding_reasoning: output },
     tokens_out: output === null && thoughts === null ? null : (output ?? 0) + (thoughts ?? 0) };
 }
 
@@ -166,7 +222,13 @@ async function reconcile(job: Json, ctx: ReconcileContext): Promise<void> {
     if (reply?.error_code === 'job_unknown') ctx.store.updateJob(job.id, { error: 'SERVICE_STOPPED_DURING_JOB; no helper reservation recorded' });
     return;
   }
+  if (typeof saved.usage?.knownProjectCostUsd === 'string')
+    ctx.store.annotateJob(job.id, { known_project_turn_cost_usd: saved.usage.knownProjectCostUsd });
   const accounting = { cost_usd: saved.actual_usd ?? null, ...usageFields(saved.usage) };
+  if (saved.status === 'failed' && saved.error === 'http_402') {
+    ctx.store.updateJob(job.id, { ...accounting, status: 'failed', error: 'HELPER_FAILED: http_402' });
+    return;
+  }
   if (saved.status === 'completed') {
     let output: Json | null = reply?.result ?? null;
     if (!output) {
@@ -174,7 +236,7 @@ async function reconcile(job: Json, ctx: ReconcileContext): Promise<void> {
     }
     if (output?.status === 'completed' && output.job_id === job.id && typeof output.text === 'string') {
       const error = resultError(output);
-      ctx.store.updateJob(job.id, { ...accounting, status: error ? 'failed' : 'completed', error, result: output.text || null, reported_model: output.model ?? null });
+      ctx.store.updateJob(job.id, { ...accounting, status: error ? 'failed' : 'completed', error, result: output.text || null, reported_model: servedModel(output) });
       return;
     }
   }
@@ -184,9 +246,12 @@ async function reconcile(job: Json, ctx: ReconcileContext): Promise<void> {
 async function probe(ctx: ProbeContext): Promise<ProbeResult> {
   const helper = helperFor(ctx);
   if (!helper) return { state: 'unavailable', reason: 'Gemini helper or its configured Python interpreter is missing; run Enter-ApiKey.ps1' };
-  const { code, reply } = await helperCall(helper, ['status']);
+  const { code, reply } = await helperCall(helper, ['status', '--ac-job']);
   if (code === null || !reply) return { state: 'unavailable', reason: 'Gemini credit helper did not answer' };
   const script = helper.prefix?.[1] ?? helper.file;
+  const providerUsage = providerCutoffUsage(reply);
+  if (providerUsage) return { state: 'verified', binarySha256: fs.existsSync(script) ? await hashFile(script) : null,
+    reason: providerUsage.source };
   // Blockers (no key, no funding, disabled) are setup states: the route stays unavailable until the helper is ready.
   return code === 0 && reply.status === 'ready'
     ? { state: 'verified', binarySha256: fs.existsSync(script) ? await hashFile(script) : null, reason: 'helper ready; it admits each request itself' }
@@ -197,7 +262,9 @@ async function probe(ctx: ProbeContext): Promise<ProbeResult> {
 async function observeUsage(ctx: ProbeContext): Promise<UsageSnapshot | undefined> {
   const helper = helperFor(ctx);
   if (!helper) return;
-  const { code, reply } = await helperCall(helper, ['status']);
+  const { code, reply } = await helperCall(helper, ['status', '--ac-job']);
+  const providerUsage = code === 0 || code === 2 ? providerCutoffUsage(reply) : undefined;
+  if (providerUsage) return providerUsage;
   const credits = reply?.credits;
   const blocked = code === 2 && reply?.status === 'blocked';
   if (!(code === 0 && reply?.status === 'ready') && !blocked) {
@@ -251,12 +318,14 @@ export const geminiApi: PlatformAdapter = {
   // The weekly row paces spend-down only; the helper's binding limit is its rolling 30-day budget.
   routeQuotaWindows: rows => rows.filter(row => !(row.pool === 'prepaid' && row.window === 'weekly')),
   estimatedCost(model, _effort, promptChars, options) {
-    const rates = worstRates(readCatalog(registryRoot(options?.geminiHelper, options?.home)).models[model ?? MODELS.pro]);
+    const entry = readCatalog(registryRoot(options?.geminiHelper, options?.home)).models[model ?? MODELS.pro];
+    const rates = worstRates(entry);
     if (!rates) return null;
     const output = Number.isInteger(options?.max_output_tokens) ? Number(options!.max_output_tokens) : 8192;
     const input = Math.ceil(promptChars / 3);
     return { expectedUsd: rates.input * input + rates.output * Math.min(output, 2000),
-      worstCaseUsd: (rates.input * input + rates.output * (output + THINKING_RESERVE)) * 1.15, basis: 'pricing' as const };
+      worstCaseUsd: (rates.input * input + rates.output * (output + THINKING_RESERVE)) * 1.15, basis: 'pricing' as const,
+      ...(entry.output_token_limit ? { outputTokenLimit: entry.output_token_limit } : {}) };
   },
   checkBudget({ model, promptChars, options, input, home }) {
     const estimate = geminiApi.estimatedCost!(model, null, promptChars, {
@@ -284,7 +353,12 @@ export const geminiApi: PlatformAdapter = {
     if (!Number.isInteger(tokens) || tokens < 256 || tokens > 65536) fail('INVALID_INPUT', 400, 'max_output_tokens must be 256-65536');
     if (entry?.output_token_limit && tokens > entry.output_token_limit)
       fail('INVALID_INPUT', 400, `max_output_tokens exceeds the ${model} limit of ${entry.output_token_limit}`);
-    return { max_cost_usd: cost, max_output_tokens: tokens,
+    const project = input.tools === 'project';
+    const turns = input.max_turns ?? 3;
+    if (!project && input.max_turns !== undefined) fail('INVALID_INPUT', 400, 'Gemini max_turns needs tools=project');
+    if (project && (!Number.isInteger(turns) || turns < 2 || turns > 4))
+      fail('INVALID_INPUT', 400, 'Gemini project tools max_turns must be 2 to 4');
+    return { max_cost_usd: cost, max_output_tokens: tokens, ...(project ? { max_turns: turns } : {}),
       purpose: text(input.purpose, 'purpose (the concrete benefit of this request)', 1000), deliverable: text(input.deliverable, 'deliverable', 500) };
   },
   launch,

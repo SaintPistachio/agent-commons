@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { claude, claudeArgs } from '../src/adapters/claude.ts';
-import { codex, codexArgs } from '../src/adapters/codex.ts';
+import { codex, codexArgs, readCodexCredentialStore } from '../src/adapters/codex.ts';
 import { codexLimits } from '../src/adapters/codex-limits.ts';
 import { catalogDiscoveries, catalogStatus, chooseClaudeModel, chooseCodexModel,
   cliEfforts, queuedCliSelection, readClaudeModels, readCodexModels } from '../src/adapters/cli-models.ts';
@@ -128,10 +128,26 @@ test('Codex resolves visible newest slugs with trusted metadata and delegates th
   assert.equal(choose({ explicitModel: true, model: 'gpt-7.1-sol', effort: 'high' }).model, 'gpt-7.1-sol');
   for (const effort of ['xhigh', 'ultra']) assert.equal(choose({ effort, explicitEffort: true }).effort, effort);
   assert.match(choose({ model: 'gpt-6-luna', explicitModel: true, effort: 'ultra', explicitEffort: true }).error ?? '', /unsupported effort/);
+  const frontierOnly = { ...cache, models: cache.models.map(model => model.id === 'gpt-6.2-astra'
+    ? { ...model, efforts: ['ultra'], defaultEffort: 'ultra' } : model) };
+  assert.match(chooseCodexModel({ ...base, explicitModel: true, model: 'gpt-6.2-astra' }, frontierOnly).error ?? '', /unsupported effort medium/);
+  assert.match(queuedCliSelection(frontierOnly, { model: 'gpt-6.2-astra', effort: 'medium', req_eff: 'med',
+    options: { model_source: { state: 'fallback' } } }).error ?? '', /no longer supported/);
   const foreign = readCodexModels('0.164.0', f.home, NOW);
   assert.deepEqual(chooseCodexModel({ ...base, eff: 'max', effort: 'max' }, foreign), {
     model: null, effort: 'high', source: { state: 'fallback', reason: catalogStatus(foreign) },
   });
+  const substitute = choose({ model: 'gpt-6-luna', explicitModel: true, effort: 'ultra', explicitEffort: true, allowFallback: true });
+  assert.equal(substitute.model, 'gpt-6-luna');
+  assert.deepEqual(typeof substitute.source === 'object' && substitute.source.requested, { model: 'gpt-6-luna', effort: 'ultra' });
+  assert.notEqual(substitute.effort, 'ultra');
+  const noModel = choose({ model: 'gpt-removed', explicitModel: true, allowFallback: true });
+  assert.equal(noModel.effort, 'medium');
+  assert.ok(noModel.model && noModel.model !== 'gpt-removed');
+  const recovered = queuedCliSelection(cache, { model: 'gpt-removed', effort: 'medium', req_eff: 'med',
+    options: { advice_model_fallback: true } });
+  assert.equal(recovered.fallback?.requested?.model, 'gpt-removed');
+  assert.equal(recovered.fallback?.used?.effort, 'medium');
   const queued = { model: 'gpt-6.10-sol', effort: 'max', req_eff: 'max' };
   assert.match(queuedCliSelection(cache, queued).error ?? '', /no longer supported/);
   const dispatched = queuedCliSelection(foreign, queued);
@@ -148,6 +164,21 @@ test('Codex resolves visible newest slugs with trusted metadata and delegates th
   const argv = codexArgs({ file: 'codex', prefix: ['stub'] }, { ...choose({ effort: 'ultra', explicitEffort: true }), mode: 'advice' }, '/project', '/job');
   assert.deepEqual(argv.slice(-4), ['-m', 'gpt-6.10-sol', '-c', 'model_reasoning_effort="ultra"']);
   assert.ok(argv.includes('--json'));
+});
+
+test('isolated Codex keeps only the configured credential store', t => {
+  const f = fixture(fn => t.after(fn));
+  const config = path.join(f.home, 'config.toml');
+  assert.equal(readCodexCredentialStore(f.home), undefined);
+  fs.writeFileSync(config, 'cli_auth_credentials_store = "auto"\nmodel_provider = "custom"\n[mcp_servers.unwanted]\ncommand = "unwanted"\n');
+  const args = codexArgs({ file: 'codex' }, { mode: 'advice' }, '/repo', '/job', readCodexCredentialStore(f.home));
+  assert.ok(args.includes('--ignore-user-config'));
+  assert.ok(args.includes('cli_auth_credentials_store="auto"'));
+  assert.ok(!args.some(arg => /model_provider|unwanted/.test(arg)));
+  fs.writeFileSync(config, '[profile]\ncli_auth_credentials_store = "keyring"\n');
+  assert.equal(readCodexCredentialStore(f.home), undefined);
+  fs.writeFileSync(config, 'cli_auth_credentials_store = "unknown"\n');
+  assert.throws(() => readCodexCredentialStore(f.home), /Unsupported Codex CLI credential store/);
 });
 
 test('Claude uses aliases for tracked profiles, validates against the newest release, and never infers Fable', t => {

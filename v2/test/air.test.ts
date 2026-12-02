@@ -6,6 +6,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Store, CommonsError, type Actor } from './fixtures/service.ts';
 import { parsePacket } from '../src/air/parser.ts';
+import { checkWorkerBlock } from '../src/air/worker.ts';
 import { AirParseError } from '../src/air/types.ts';
 import { toolReply, toolError } from '../src/mcp-reply.ts';
 import { RemoteError } from '../src/client.ts';
@@ -37,6 +38,9 @@ test('1. the parser rejects malformed packets before any database work', () => {
   assert.equal(parseCode('@air1\n#0 ref x\n#2 ref y'), 'BAD_INDEX');
   assert.equal(parseCode('@air1\n#0 ref x\n#1 dec ev=#2 "s"'), 'FORWARD_REF');
   assert.equal(parseCode('@air1\n#0 dec ev=#0 "s"'), 'FORWARD_REF');
+  const badFirstRef = failure(() => parsePacket('@air1\n#0 dec ev=#t "s"'));
+  assert.equal(badFirstRef.code, 'BAD_REF');
+  assert.equal(badFirstRef.message, '#0 has no earlier nodes to reference.');
   for (const p of ['0', '1', '-0.1', '1.2']) assert.equal(parseCode(`@air1\n#0 dec p=${p} "s"`), 'BAD_CONFIDENCE', p);
   assert.equal(parseCode('@air1\n#0 frob "s"'), 'UNKNOWN_OPCODE');
   assert.equal(parseCode('@air1\n#0 tupd t=t4 st=done'), 'MISSING_FIELD');
@@ -94,6 +98,34 @@ test('3. a failing node rolls back every earlier node and stores no operation', 
   assert.deepEqual({ tasks: f.count('tasks'), decisions: f.count('decisions'), events: f.count('events'), operations: f.count('operations') }, before);
   assert.equal(failure(() => f.tx(f.claude, '@air1\n#0 dec "kept?"\n#1 ask to=nobody "hello"')).code, 'ACTOR_NOT_FOUND');
   assert.equal(f.count('decisions'), before.decisions);
+});
+
+test('symbolic AIR labels give concrete corrections and leave the operation retryable', t => {
+  const f = fixture(t);
+  const packet = (taskLabel: string, jobLabel: string, taskRef: string) =>
+    `@air1 p=p1\n${taskLabel} tnew "Review task"\n${jobLabel} job "Review the change" t=${taskRef} route=claude intent=review mode=advice proto=air cost=sub`;
+  const input = { project_id: f.project.id, operation_id: 'numeric-labels' };
+  const send = (body: string) => f.call(f.claude, 'air_tx', { ...input, packet: body });
+  const before = { tasks: f.count('tasks'), jobs: f.count('jobs'), operations: f.count('operations') };
+  const invalid = [
+    [packet('#t', '#j', '#t'), '@air1 err line=2 code=BAD_NODE msg="Expected #0 <opcode>. Number nodes #0, #1, ... in order."'],
+    [packet('#0', '#j', '#t'), '@air1 err line=3 code=BAD_NODE msg="Expected #1 <opcode>. Number nodes #0, #1, ... in order."'],
+    [packet('#0', '#1', '#t'), '@air1 err line=3 node=1 code=BAD_REF msg="Use a numeric reference to an earlier node, such as #0."'],
+  ];
+  for (const [body, reply] of invalid) {
+    const err = failure(() => send(body));
+    assert.deepEqual(toolError('air_tx', new RemoteError(err.code, err.message), input), {
+      isError: true, content: [{ type: 'text', text: reply }],
+    });
+    assert.deepEqual({ tasks: f.count('tasks'), jobs: f.count('jobs'), operations: f.count('operations') }, before);
+  }
+  const result = send(packet('#0', '#1', '#0'));
+  const task = f.call(f.claude, 'task_read', { task_id: result.handles['0'].split('@')[0] }).task;
+  const job = f.store.jobByRef(result.handles['1']);
+  assert.equal(job.task_id, task.id);
+  assert.equal(job.status, 'queued');
+  assert.deepEqual({ tasks: f.count('tasks'), jobs: f.count('jobs'), operations: f.count('operations') },
+    { tasks: before.tasks + 1, jobs: before.jobs + 1, operations: before.operations + 1 });
 });
 
 test('4. replaying an air_tx returns the same handles; changed input with the same operation_id conflicts', t => {
@@ -202,7 +234,7 @@ test('job nodes keep every job_submit rule; proto takes text or air', t => {
   const r = f.tx(f.claude, '@air1\n#0 tnew "with a job"\n#1 job t=#0 route=antigravity task=review "review this"');
   assert.match(r.handles['1'], /^j\d+$/);
   const job = f.call(f.claude, 'job_status', { job_id: r.handles['1'] }).job;
-  assert.equal(job.route, 'antigravity'); assert.deepEqual(job.options, { task: 'review', cost_class: 'omitted', selection: { intent: 'code', eff: 'med', source: 'inferred', reasons: ['default'] } });
+  assert.equal(job.route, 'antigravity'); assert.deepEqual(job.options, { task: 'review', advice_model_fallback: true, cost_class: 'omitted', selection: { intent: 'code', eff: 'med', source: 'inferred', reasons: ['default'] } });
 });
 
 test('an existing ID that looks like a handle wins over the handle', t => {
@@ -226,4 +258,16 @@ test('schema 5 backfills short handles for existing projects and artifacts', t =
   assert.equal(store.handleOf('a', (store.db.prepare('SELECT id FROM artifacts').get() as any).id), 'a1');
   const third = f.call(f.claude, 'project_create', { name: 'Third', operation_id: f.op() }).project;
   assert.equal(store.handleOf('p', third.id), 'p3', 'new projects continue the numbering');
+});
+test('worker chk drops exact confidence endpoints only and preserves strict AIR validation', () => {
+  const chk = (p: string) => checkWorkerBlock(`@air1\n#0 chk verdict=ok "verified" ${p}`);
+  for (const p of ['', 'p=0', 'p=1', 'p=1.0', 'p=.0']) {
+    assert.deepEqual(chk(p), { ok: true, nodes: 1, verdict: 'ok', p: null, summary: 'verified' });
+  }
+  assert.deepEqual(chk('p=.9'), { ok: true, nodes: 1, verdict: 'ok', p: 0.9, summary: 'verified' });
+  for (const p of ['p=-.1', 'p=2', 'p="1"', 'p=1.00001']) {
+    assert.deepEqual(chk(p), { ok: false, code: 'BAD_CONFIDENCE', line: 2 });
+  }
+  assert.deepEqual(chk('p=1 p=.9'), { ok: false, code: 'DUPLICATE_FIELD', line: 2 });
+  assert.deepEqual(checkWorkerBlock('@air1\n#0 dec "verified" p=1'), { ok: false, code: 'BAD_CONFIDENCE', line: 2 });
 });

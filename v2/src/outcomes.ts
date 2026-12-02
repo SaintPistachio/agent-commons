@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { ANTIGRAVITY_RECEIPT_SOURCE } from './adapters/antigravity-receipt.ts';
 
 export const CALLER_OUTCOMES = ['accepted', 'rejected', 'redone', 'applied', 'verify_pass', 'verify_fail'] as const;
 export type CallerOutcome = typeof CALLER_OUTCOMES[number];
@@ -20,6 +21,10 @@ type Configuration = {
   route: string; intent: string; eff: string; model: string; nativeEffort: string | null; mode: string;
 };
 const DAY = 86_400_000;
+const modelMatchesConfiguration = `(j.reported_model=j.resolved_model AND
+  (coalesce(json_extract(j.options,'$.cli.transport'),'')<>'acp' OR
+    (json_extract(j.options,'$.model_evidence.source')='${ANTIGRAVITY_RECEIPT_SOURCE}' AND
+      json_extract(j.options,'$.model_evidence.served_model')=j.reported_model)))`;
 
 /**
  * Compare the latest explicit decision per job, preferring exact `(route, intent, eff, model, nativeEffort, mode)`.
@@ -47,7 +52,8 @@ export function acceptanceHistory(db: DatabaseSync, c: Configuration, at = Date.
       SELECT max(id) FROM job_outcomes WHERE job_id=j.id AND kind IN ('accepted','rejected')
     )
     WHERE j.route=? AND j.req_intent=? AND j.req_eff=? AND j.resolved_model=? AND j.resolved_eff IS ?
-      AND j.mode=? AND j.status='completed' AND (j.reported_model IS NULL OR j.reported_model=j.resolved_model)
+      AND j.mode=? AND j.status='completed' AND ${modelMatchesConfiguration}
+      AND json_type(j.options,'$.dispatch_selection_fallback') IS NULL
       AND o.created_at>=? AND o.created_at<=?
   `).all(c.route, c.intent, c.eff, c.model, c.nativeEffort, c.mode, minDate, maxDate) as { kind: string; created_at: string }[];
   const exactScore = score(exact, 1, 2);
@@ -59,7 +65,8 @@ export function acceptanceHistory(db: DatabaseSync, c: Configuration, at = Date.
       SELECT max(id) FROM job_outcomes WHERE job_id=j.id AND kind IN ('accepted','rejected')
     )
     WHERE j.route=? AND j.req_intent=? AND j.resolved_model=? AND j.mode=?
-      AND j.status='completed' AND (j.reported_model IS NULL OR j.reported_model=j.resolved_model)
+      AND j.status='completed' AND ${modelMatchesConfiguration}
+      AND json_type(j.options,'$.dispatch_selection_fallback') IS NULL
       AND o.created_at>=? AND o.created_at<=?
   `).all(c.route, c.intent, c.model, c.mode, minDate, maxDate) as { kind: string; created_at: string }[];
   return score(broader, 2, 4);

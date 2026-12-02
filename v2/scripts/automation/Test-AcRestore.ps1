@@ -61,10 +61,14 @@ try {
       if (-not $newest) { throw "no complete backup in $CloudDestination" }
       $cloudHome = Join-Path $scratch 'cloud-home'
       $scratchHelper = Join-Path $scratch 'cloud-helper'
+      $scratchGemini = Join-Path $scratch 'cloud-gemini'
       $bundleArgs = @('--disable-warning=ExperimentalWarning', $cli, 'bundle-restore',
-        '--source', $newest.Bundle, '--home', $cloudHome, '--helper-root', $scratchHelper,
+        '--source', $newest.Bundle, '--home', $cloudHome, '--helper-root', $scratchHelper, '--gemini-helper-root', $scratchGemini,
         '--staging-parent', $scratch)
-      Invoke-AcCloudBundleCli $node $bundleArgs $keyPath $recoveryKeyFile $archiveMode
+      $restore = Invoke-AcCloudBundleCli $node $bundleArgs $keyPath $recoveryKeyFile $archiveMode | ConvertFrom-Json
+      if ($restore.helperRestored -isnot [bool] -or $restore.geminiRestored -isnot [bool]) {
+        throw 'Bundle restore returned no usable ledger receipt'
+      }
       Assert-AcRestoredStatus $cloudHome
       $integrity = @'
 const { DatabaseSync } = require('node:sqlite');
@@ -74,9 +78,14 @@ try {
   if (rows.length !== 1 || rows[0].integrity_check !== 'ok') process.exitCode = 1;
 } finally { db.close(); }
 '@
-      & $node --disable-warning=ExperimentalWarning -e $integrity (Join-Path $scratchHelper '.local\usage.sqlite3')
-      if ($LASTEXITCODE) { throw "restored usage.sqlite3 integrity_check failed ($LASTEXITCODE)" }
-      $results += "cloud $(Split-Path $newest.Bundle -Leaf) restored; status and helper integrity OK"
+      $restoredLedgers = @()
+      if ($restore.helperRestored) { $restoredLedgers += $scratchHelper }
+      if ($restore.geminiRestored) { $restoredLedgers += $scratchGemini }
+      foreach ($helperRoot in $restoredLedgers) {
+        & $node --disable-warning=ExperimentalWarning -e $integrity (Join-Path $helperRoot '.local\usage.sqlite3')
+        if ($LASTEXITCODE) { throw "restored usage.sqlite3 integrity_check failed ($LASTEXITCODE)" }
+      }
+      $results += "cloud $(Split-Path $newest.Bundle -Leaf) restored; status and included ledgers passed integrity checks"
     } catch { $failures += "cloud: $($_.Exception.Message)" }
   }
 } catch { $failures += $_.Exception.Message }

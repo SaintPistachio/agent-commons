@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { compareCliVersions, parseCliVersion } from './cli-freshness.ts';
-import { highestSupportedEffort, isModelEntitled } from './model-pricing.ts';
+import { compatibleEffort, highestSupportedEffort, isMaxEffort, isModelEntitled, modelPricing } from './model-pricing.ts';
 import type { Json } from '../store.ts';
 import type { ModelChoice, ModelChoiceRequest, ModelDiscoveries, ModelSourceFallback } from './types.ts';
 
@@ -226,16 +226,50 @@ function pick(snapshot: CatalogSnapshot, request: ModelChoiceRequest, model: str
   let effort = request.effort;
   if (!request.explicitEffort && (!effort || ((request.explicitModel || !request.tracksLatest || request.eff === 'max') && !entry.efforts.includes(effort)))) {
     effort = request.eff === 'max' ? (highestSupportedEffort(entry.efforts) ?? entry.defaultEffort ?? effort)
-      : (entry.defaultEffort ?? effort);
+      : (isMaxEffort(entry.defaultEffort) ? effort : (entry.defaultEffort ?? effort));
   }
   if (!effort || !entry.efforts.includes(effort))
     return { error: `unsupported effort ${effort ?? '(none)'} for ${model}; supported: ${entry.efforts.join(', ') || 'none'}` };
   return { model, effort, source: snapshot.source };
 }
 
+function recoverChoice(snapshot: CatalogSnapshot, request: ModelChoiceRequest, preferred: string | null, reason: string): ModelChoice {
+  if ((request.model && !MODEL.test(request.model)) || (request.effort && !EFFORT.test(request.effort))) return { error: reason };
+  const requested = { model: request.model ?? preferred, effort: request.effort };
+  const exact = requested.model ? findModel(snapshot, requested.model) : undefined;
+  const line = exact?.family ?? modelPricing(requested.model)?.line;
+  const tier = modelPricing(requested.model)?.tier ?? (request.intent === 'fast' ? 1 : request.intent === 'code' ? 2 : 3);
+  const candidates = [exact, preferred ? findModel(snapshot, preferred) : undefined,
+    ...snapshot.models.filter(candidate => !candidate.hidden).sort((a, b) =>
+      Number(b.family === line) - Number(a.family === line) ||
+      Math.abs((modelPricing(a.id)?.tier ?? tier) - tier) - Math.abs((modelPricing(b.id)?.tier ?? tier) - tier))];
+  for (const candidate of candidates) {
+    if (!candidate || !isModelEntitled(candidate.id, request.entitledModels, request.unentitledModels)) continue;
+    if (candidate !== exact && !request.allowPremium && modelPricing(candidate.id)?.tier === 4) continue;
+    const effort = compatibleEffort(candidate.efforts, requested.effort ?? 'medium',
+      request.eff === 'max' || (request.explicitEffort && isMaxEffort(request.effort)));
+    if (!effort) continue;
+    const model = candidate === exact && requested.model ? requested.model : candidate.id;
+    return { model, effort, source: { state: 'fallback', reason, requested, used: { model, effort } } };
+  }
+  return { error: reason };
+}
+
+function selectCatalogChoice(snapshot: CatalogSnapshot, request: ModelChoiceRequest, model: string | null): ModelChoice {
+  const chosen = pick(snapshot, request, model);
+  if (!request.allowFallback) return chosen;
+  const reason = chosen.error ?? (chosen.model && !isModelEntitled(
+    findModel(snapshot, chosen.model)?.id ?? chosen.model, request.entitledModels, request.unentitledModels)
+    ? `${chosen.model} is unavailable for this account` : undefined);
+  if (reason) return recoverChoice(snapshot, request, model, reason);
+  if (!chosen.error && request.effort && chosen.effort !== request.effort)
+    return recoverChoice(snapshot, request, model, `unsupported effort ${request.effort} for ${model}`);
+  return chosen;
+}
+
 export function chooseCodexModel(request: ModelChoiceRequest, snapshot: CatalogSnapshot): ModelChoice {
   if (snapshot.state !== 'trusted') return fallbackChoice(snapshot, request);
-  if (request.explicitModel || !request.tracksLatest) return pick(snapshot, request, request.model);
+  if (request.explicitModel || !request.tracksLatest) return selectCatalogChoice(snapshot, request, request.model);
   const supportsReqEffort = (candidate: CatalogModel) =>
     !request.explicitEffort || !request.effort || candidate.efforts.includes(request.effort);
   const available = (line: string) => {
@@ -254,7 +288,7 @@ export function chooseCodexModel(request: ModelChoiceRequest, snapshot: CatalogS
   } else {
     model = available('sol') ?? available('astra') ?? available('terra');
   }
-  return pick(snapshot, request, model);
+  return selectCatalogChoice(snapshot, request, model);
 }
 
 export function claudeFallback(intent: ModelChoiceRequest['intent']): string {
@@ -264,7 +298,7 @@ export function claudeFallback(intent: ModelChoiceRequest['intent']): string {
 export function chooseClaudeModel(request: ModelChoiceRequest, snapshot: CatalogSnapshot): ModelChoice {
   const fallback = claudeFallback(request.intent);
   if (snapshot.state !== 'trusted') return fallbackChoice(snapshot, request);
-  if (request.explicitModel || !request.tracksLatest) return pick(snapshot, request, request.model);
+  if (request.explicitModel || !request.tracksLatest) return selectCatalogChoice(snapshot, request, request.model);
   const canUse = (line: string) =>
     !!findModel(snapshot, line) && isModelEntitled(line, request.entitledModels, request.unentitledModels);
   let alias = fallback;
@@ -274,11 +308,13 @@ export function chooseClaudeModel(request: ModelChoiceRequest, snapshot: Catalog
   } else if (request.intent === 'fast' && request.eff !== 'high') {
     alias = canUse('haiku') ? 'haiku' : fallback;
   }
-  return pick(snapshot, request, alias);
+  return selectCatalogChoice(snapshot, request, alias);
 }
 
-/** Recheck a queued choice without selecting a different catalog model at dispatch. */
-export function queuedCliSelection(snapshot: CatalogSnapshot, job: Json): {
+/** Recheck compatibility against current metadata before launching the provider. */
+export function queuedCliSelection(snapshot: CatalogSnapshot, job: Json, entitlements?: {
+  entitled: ReadonlySet<string>; unentitled: ReadonlySet<string>;
+}): {
   model: string | null; effort: string | null; fallback?: ModelSourceFallback; error?: string;
 } {
   const model = typeof job.model === 'string' ? job.model : null;
@@ -293,11 +329,23 @@ export function queuedCliSelection(snapshot: CatalogSnapshot, job: Json): {
   // A job submitted with the CLI default still uses the default if the catalog becomes trusted.
   if (model === null) return { model, effort };
   const entry = findModel(snapshot, model);
-  if (!entry) return { model, effort, error: 'the queued model is no longer available in the trusted inventory' };
-  if (!effort || !entry.efforts.includes(effort)) {
+  const entitled = entry && isModelEntitled(entry.id, entitlements?.entitled, entitlements?.unentitled);
+  const issue = !entry ? 'the queued model is no longer available in the trusted inventory'
+    : !entitled ? 'the queued model is unavailable for this account'
+    : !effort || !entry.efforts.includes(effort) ? `the queued effort is no longer supported for ${entry.id}` : null;
+  if (issue && job.options?.advice_model_fallback) {
+    const choice = recoverChoice(snapshot, { intent: job.req_intent ?? 'code', eff: job.req_eff ?? 'med', model, effort,
+      explicitModel: job.options.cli_explicit_model === true, explicitEffort: job.options.cli_explicit_effort === true,
+      tracksLatest: false, allowPremium: job.req_eff === 'max', entitledModels: entitlements?.entitled,
+      unentitledModels: entitlements?.unentitled }, null, issue);
+    if (!choice.error && typeof choice.source === 'object') return { model: choice.model, effort: choice.effort, fallback: choice.source };
+  }
+  if (!entry || !entitled) return { model, effort, error: issue! };
+  if (issue) {
     // A fallback job's implicit effort was not selected against this model's metadata.
     if (job.options?.model_source?.state === 'fallback' &&
-        job.options?.cli_explicit_effort !== true && entry.defaultEffort)
+        job.options?.cli_explicit_effort !== true && entry.defaultEffort &&
+        (job.req_eff === 'max' || !isMaxEffort(entry.defaultEffort)))
       return { model, effort: entry.defaultEffort };
     return { model, effort, error: `the queued effort is no longer supported for ${entry.id}` };
   }

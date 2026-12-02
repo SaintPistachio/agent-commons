@@ -292,6 +292,17 @@ if __name__ == "__main__":
 
 
 class RegisteredModelTests(unittest.TestCase):
+    def test_pro_reasoning_mode_validation_and_readback(self):
+        from openai_capabilities.adapters import reported_configuration
+        payload = {"input": "Synthetic", "max_output_tokens": 100, "reasoning": {"mode": "pro", "effort": "medium"}}
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra"):
+            body = validate_payload({"capability": "responses", "model": model, "tier": "default", "payload": payload.copy()})
+            self.assertEqual(body["reasoning"], payload["reasoning"])
+        with self.assertRaises(AdapterError):
+            validate_payload({"capability": "responses", "model": "gpt-6-luna", "tier": "default", "payload": payload.copy()})
+        self.assertEqual(reported_configuration({"reasoning": {"mode": "pro"}})["reported_reasoning_mode"], "pro")
+        self.assertNotIn("reported_reasoning_mode", reported_configuration({"reasoning": {"effort": "medium"}}))
+
     def test_responses_models_come_from_the_verified_registry(self):
         from openai_capabilities.adapters import _registered_responses_models
         registered = _registered_responses_models()

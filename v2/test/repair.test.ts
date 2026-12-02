@@ -10,11 +10,12 @@ import { Store, type Actor, type Json } from './fixtures/service.ts';
 import { adapter } from '../src/adapters/registry.ts';
 import { planCorrection, repairTrigger } from '../src/repair.ts';
 import { SCHEMA_VERSION } from '../src/schema.ts';
+import { CommonsError } from '../src/errors.ts';
 
 const GOOD_AIR = 'Answer.\n@air1\n#0 chk "done" verdict=ok p=.9';
 const BAD_AIR = 'Answer without a block.';
 
-function fixture(t: any) {
+function fixture(t: any, allowGemini = false) {
   // The repository is outside the Agent Commons home, as in a real install (the home is denied to workspaces).
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac2-repair-'));
   const home = path.join(dir, 'home'), repo = path.join(dir, 'repo'); fs.mkdirSync(home); fs.mkdirSync(repo);
@@ -23,7 +24,8 @@ function fixture(t: any) {
   t.after(() => { try { store.close(); } catch {} fs.rmSync(dir, { recursive: true, force: true }); });
   const claude: Actor = store.createActor('claude-desktop', 'participant', 'claude-desktop').actor;
   store.setActorTags('claude-desktop', 'anthropic', 'claude');
-  for (const id of ['claude', 'codex', 'openai-api']) store.recordProbe(adapter(id)!.capabilities, { state: 'verified', cliVersion: '1.0' });
+  const routes = ['claude', 'codex', 'openai-api', ...(allowGemini ? ['gemini-api'] : [])];
+  for (const id of routes) store.recordProbe(adapter(id)!.capabilities, { state: 'verified', cliVersion: '1.0' });
   store.call(claude, 'project_create', { name: 'Repo', root: repo, operation_id: randomUUID() });
   const submit = (extra: Record<string, unknown> = {}) =>
     store.call(claude, 'job_submit', { project_id: 'p1', prompt: 'Do the thing.', route: 'claude', intent: 'code', eff: 'med', protocol: 'air', operation_id: randomUUID(), ...extra }).job as Json;
@@ -90,29 +92,64 @@ test('edit jobs, repair=off and the effort ceiling are refused visibly', t => {
   assert.throws(() => f.submit({ repair: 'sometimes' }), /repair must be auto or off/);
 });
 
-test('at the top effort the correction is one capability step', t => {
+test('a stronger model starts at medium after a qualifying failure at high', t => {
   const f = fixture(t);
-  const original = f.submit({ eff: 'max' });
-  f.finish(original.id, { status: 'completed', result: BAD_AIR });
+  const paid = { route: 'openai-api', cost: 'paid', max_cost_usd: '1', purpose: 'p', deliverable: 'd' };
+  const original = f.submit({ ...paid, model: 'gpt-6.1-terra', eff: 'high' });
+  f.finish(original.id, { status: 'completed', result: BAD_AIR, cost_usd: 0.01 });
   const [repair] = f.repairs();
   assert.equal(repair.req_intent, 'deep');
-  assert.equal(repair.req_eff, 'max');
+  assert.equal(repair.req_eff, 'med');
+  assert.equal(f.job(repair.id).model, 'gpt-6.2-sol');
+  assert.equal(f.job(repair.id).effort, 'medium');
   assert.equal(f.job(original.id).options.repair.correction, 'capability');
+
+  const frontier = f.submit({ ...paid, model: 'gpt-6.2-astra', eff: 'max' });
+  f.finish(frontier.id, { status: 'completed', result: BAD_AIR, cost_usd: 0.01 });
+  assert.equal(f.job(frontier.id).options.repair.refused, 'NO_STRONGER_PROFILE');
+  assert.equal(f.repairs().length, 1);
+});
+
+test('a definitive API model refusal retries once within the same paid ceiling', t => {
+  const f = fixture(t);
+  const paid = { route: 'openai-api', cost: 'paid', max_cost_usd: '1', purpose: 'p', deliverable: 'd',
+    protocol: 'text', model: 'gpt-6.2-sol', max_output_tokens: 4000 };
+  const original = f.submit(paid);
+  f.store.markModelUnentitled('openai-api', original.model, 'model_not_found');
+  f.finish(original.id, { status: 'failed', error: 'HELPER_BLOCKED: model_not_found' });
+  const [retry] = f.repairs();
+  const next = f.job(retry.id);
+  assert.equal(next.model, 'gpt-6.1-terra');
+  assert.equal(next.route, original.route);
+  assert.equal(next.options.max_cost_usd, '1');
+  assert.equal(next.options.max_output_tokens, 4000);
+  assert.equal(f.job(original.id).options.recovery_selection_fallback.used.model, next.model);
+  f.finish(next.id, { status: 'failed', error: 'HELPER_BLOCKED: unsupported_model' });
+  assert.equal(f.repairs().length, 1);
+  const submitted = f.submit({ ...paid, model: 'gpt-6.1-terra' });
+  f.finish(submitted.id, { status: 'failed', error: 'HELPER_BLOCKED: model_not_found', helper_job_id: 'claimed' });
+  assert.equal(f.repairs().length, 1);
 });
 
 test('a truncated API answer gets more output room with the same model and effort, within what is left of the ceiling', t => {
   const f = fixture(t);
   const paid = { route: 'openai-api', cost: 'paid', max_cost_usd: '0.5', purpose: 'p', deliverable: 'd', protocol: 'text', max_output_tokens: 4000 };
   const original = f.submit(paid);
-  f.finish(original.id, { status: 'failed', error: 'HELPER_INCOMPLETE: max_output_tokens', helper_job_id: 'h1', cost_usd: '0.12' });
+  f.finish(original.id, { status: 'failed', error: 'HELPER_INCOMPLETE: max_output_tokens', helper_job_id: 'h1', cost_usd: '0.12',
+    result: 'Confirmed finding from the unfinished review.' });
   const [repair] = f.repairs();
   const repaired = f.job(repair.id), before = f.job(original.id);
   assert.equal(repaired.options.max_output_tokens, 8000);
   assert.equal(repaired.options.max_cost_usd, '0.38', 'only the rest of the caller ceiling, never more');
   assert.equal(repaired.model, before.model);
   assert.equal(repaired.effort, before.effort);
-  assert.equal(repaired.options.ctx, undefined, 'an incomplete answer has no output to pass on');
-  assert.match(repaired.prompt, /@repair truncated/);
+  assert.deepEqual(repaired.options.ctx, [`job:${f.store.handleOf('j', original.id)}`]);
+  assert.match(repaired.prompt, /@repair truncated.*incomplete findings are in @ctx/);
+  assert.match(f.store.artifactContent(repaired.options.ctx_artifact)!, /Confirmed finding from the unfinished review/);
+  const truncation = { kind: 'truncated', detail: 'max_output_tokens' } as const;
+  const limited = { status: 'failed', mode: 'advice', route: 'openai-api', options: { max_output_tokens: 4000 } };
+  assert.deepEqual(planCorrection(truncation, limited, 6000), { kind: 'output', maxOutputTokens: 6000 });
+  assert.deepEqual(planCorrection(truncation, limited, 4000), { refused: 'OUTPUT_AT_MAX' });
   const maxed = f.submit({ ...paid, max_output_tokens: 65536 });
   f.finish(maxed.id, { status: 'failed', error: 'HELPER_INCOMPLETE: max_output_tokens', cost_usd: '0.1' });
   assert.equal(f.job(maxed.id).options.repair.refused, 'OUTPUT_AT_MAX');
@@ -129,6 +166,75 @@ test('a truncated API answer gets more output room with the same model and effor
     assert.equal(f.job(other.id).options.repair, undefined);
   }
   assert.equal(f.repairs().length, 1);
+});
+
+test('paid review output headroom is shared by preview and submission and respects explicit limits', t => {
+  const f = fixture(t);
+  const packet = (spend: string, limit = '') => `@air1\n#0 job route=api cost=paid intent=review max_usd=${spend} purpose=p deliv=d ${limit} "Review the implementation."`;
+  const preview = (spend: string, limit = '') => f.store.call(f.claude, 'air_plan', { project_id: 'p1', packet: packet(spend, limit) }).air;
+  const review = { route: 'openai-api', cost: 'paid', intent: 'review', purpose: 'p', deliverable: 'd', protocol: 'text' };
+  assert.match(preview('2'), /status=eligible .*max_tok=32768/);
+  assert.equal(f.submit({ ...review, max_cost_usd: '2' }).options.max_output_tokens, 32768);
+  assert.match(preview('0.2'), /status=eligible .*max_tok=8192/);
+  assert.equal(f.submit({ ...review, max_cost_usd: '0.2' }).options.max_output_tokens, 8192);
+  assert.match(preview('2', 'max_tok=4096'), /status=eligible .*max_tok=4096/);
+  assert.equal(f.submit({ ...review, max_cost_usd: '2', max_output_tokens: 4096 }).options.max_output_tokens, 4096);
+  assert.equal(f.submit({ ...review, intent: 'fast', max_cost_usd: '2' }).options.max_output_tokens, 8192);
+  for (const route of ['claude', 'codex']) f.store.recordProbe(adapter(route)!.capabilities, { state: 'unavailable' });
+  const autoPacket = packet('2').replace('route=api ', 'route=auto ');
+  assert.match(f.store.call(f.claude, 'air_plan', { project_id: 'p1', packet: autoPacket }).air,
+    /status=eligible .*route=openai-api .*max_tok=32768/);
+  assert.equal(f.submit({ ...review, route: 'auto', max_cost_usd: '2' }).options.max_output_tokens, 32768);
+});
+
+test('a paid repair can omit optional partial findings when they would exceed the remaining ceiling', t => {
+  const f = fixture(t);
+  const route = adapter('openai-api')!;
+  const checkBudget = route.checkBudget;
+  route.checkBudget = ctx => {
+    if (ctx.promptChars > 2048) throw new CommonsError('BUDGET_TOO_LOW', 'Fixture larger context exceeds the ceiling');
+    checkBudget?.(ctx);
+  };
+  t.after(() => { route.checkBudget = checkBudget; });
+  const original = f.submit({ route: 'openai-api', cost: 'paid', max_cost_usd: '0.5', purpose: 'p', deliverable: 'd',
+    protocol: 'text', max_output_tokens: 4000 });
+  const partial = 'Confirmed finding. '.repeat(200);
+  f.finish(original.id, { status: 'failed', error: 'HELPER_INCOMPLETE: max_output_tokens', cost_usd: '0.12', result: partial });
+  assert.equal(f.repairs().length, 1);
+  const [repair] = f.repairs();
+  assert.equal(f.job(repair.id).options.ctx, undefined);
+  assert.equal(f.job(repair.id).options.max_cost_usd, '0.38');
+  assert.equal(f.job(original.id).result, partial);
+});
+
+test('Gemini deep reviews request more output room only within the existing spending ceiling', t => {
+  const f = fixture(t, true);
+  const helper = path.join(f.home, 'gemini-helper');
+  fs.mkdirSync(helper);
+  const catalog = path.join(helper, 'registry.json');
+  const writeCatalog = (limit: number) => fs.writeFileSync(catalog, JSON.stringify({
+    models: { 'gemini-4-neon': { output_token_limit: limit, prices: [{ from: '2026-01-01', input: '3', output: '15' }] } },
+  }));
+  const original = process.env.AGENT_COMMONS_GEMINI_HELPER_ROOT;
+  process.env.AGENT_COMMONS_GEMINI_HELPER_ROOT = helper;
+  t.after(() => {
+    if (original === undefined) delete process.env.AGENT_COMMONS_GEMINI_HELPER_ROOT;
+    else process.env.AGENT_COMMONS_GEMINI_HELPER_ROOT = original;
+  });
+  writeCatalog(65536);
+  const review = { route: 'gemini-api', cost: 'paid', intent: 'deep', purpose: 'deep review', deliverable: 'findings', protocol: 'text' };
+  for (const [spend, expected] of [['2', 32768], ['0.75', 8192]] as const) {
+    const packet = `@air1\n#0 job route=gem cost=paid intent=deep max_usd=${spend} purpose=p deliv=d "Review the implementation."`;
+    const preview = f.store.call(f.claude, 'air_plan', { project_id: 'p1', packet }).air;
+    assert.match(preview, new RegExp(`status=eligible .*max_tok=${expected}`));
+    const submitted = f.submit({ ...review, max_cost_usd: spend });
+    assert.equal(submitted.options.max_output_tokens, expected);
+    assert.equal(submitted.options.max_cost_usd, spend);
+    assert.equal(submitted.timeout_ms, 600000);
+    assert.equal(submitted.options.repair_policy, 'off');
+  }
+  writeCatalog(16384);
+  assert.equal(f.submit({ ...review, max_cost_usd: '2' }).options.max_output_tokens, 8192);
 });
 
 test('a failure while linking the repair leaves no unlinked repair behind', t => {

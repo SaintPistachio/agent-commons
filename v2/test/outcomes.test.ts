@@ -138,6 +138,7 @@ test('route history needs ten distinct decisions on both sides and cannot bypass
   hooks.jobConfiguration = () => ({ model: 'native', effort: 'normal' });
   const add = (route: string, decision: 'accepted' | 'rejected') => {
     const job = makeJob(route);
+    store.db.prepare("UPDATE jobs SET reported_model='native' WHERE id=?").run(job.id);
     appendOutcome(store.db, job.id, decision, 'test decision', actor.id);
     return job;
   };
@@ -146,6 +147,11 @@ test('route history needs ten distinct decisions on both sides and cannot bypass
     const job = add('peer', 'accepted');
     appendOutcome(store.db, job.id, 'accepted', 'duplicate feedback on the same job', actor.id);
   }
+  const configuredOnly = add('peer', 'accepted');
+  store.db.prepare('UPDATE jobs SET options=? WHERE id=?')
+    .run(JSON.stringify({ cli: { transport: 'acp' }, model_evidence: { configured_model: 'native', served_model: null } }), configuredOnly.id);
+  const unreported = add('peer', 'accepted');
+  store.db.prepare('UPDATE jobs SET reported_model=NULL WHERE id=?').run(unreported.id);
   const pick = (intent = 'code', effort = 'med') => hooks.pickRoute(actor, {}, 'advice', intent, effort);
   assert.equal(acceptanceHistory(store.db, { route: 'peer', intent: 'code', eff: 'med', model: 'native', nativeEffort: 'normal', mode: 'advice' }).n, 9);
   assert.equal(pick().route, 'first');

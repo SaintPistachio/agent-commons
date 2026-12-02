@@ -153,8 +153,8 @@ test('an outcome-history swap keeps the allowance reason unless it lands on the 
   for (const route of ['a', 'b', 'c']) profile.run(route, new Date().toISOString());
   const decide = (route: string, kind: string) => {
     const id = randomUUID();
-    f.store.db.prepare(`INSERT INTO jobs(id,project_id,route,mode,prompt,status,timeout_ms,created_by,created_at,req_intent,req_eff,resolved_model,resolved_eff)
-      VALUES(?,(SELECT id FROM projects LIMIT 1),?,'advice','x','completed',1000,'claude-desktop',?,'code','med','native','normal')`).run(id, route, new Date().toISOString());
+    f.store.db.prepare(`INSERT INTO jobs(id,project_id,route,mode,prompt,status,timeout_ms,created_by,created_at,req_intent,req_eff,resolved_model,resolved_eff,reported_model)
+      VALUES(?,(SELECT id FROM projects LIMIT 1),?,'advice','x','completed',1000,'claude-desktop',?,'code','med','native','normal','native')`).run(id, route, new Date().toISOString());
     f.store.db.prepare("INSERT INTO job_outcomes(job_id,kind,detail,actor_id,created_at) VALUES(?,?,'t','claude-desktop',?)").run(id, kind, new Date().toISOString());
   };
   for (let i = 0; i < 10; i++) { decide('b', 'rejected'); decide('c', 'accepted'); }
@@ -212,13 +212,13 @@ test('windowPace and windowProjection calculate advisory burn rate, early guard,
   assert.equal(bindingWindow([w('p', '300m', 90, 1 * H), w('p', '10080m', 25, 100 * H)])?.window, '10080m');
 });
 
-test('prepaid spend-down: an unused weekly grant budget joins the subscription band only when cost is omitted', t => {
+test('OpenAI auto prefers fresh prepaid credit with supplied context and honors spending controls', t => {
   const f = fixture(t);
   fs.writeFileSync(path.join(f.repo, 'a.md'), 'context');
   const ctx = { context_refs: ['file:a.md'] };
-  const prepaid = (remaining: number, resetsInMs: number, extra: Record<string, unknown> = {}) => f.store.recordUsage('openai-api', [
-    { pool: 'prepaid', window: 'grant', remaining_percent: 95, resets_at: new Date(Date.now() + 20 * 24 * H).toISOString() },
-    { pool: 'prepaid', window: 'weekly', remaining_percent: remaining, resets_at: new Date(Date.now() + resetsInMs).toISOString(), ...extra },
+  const prepaid = (remaining: number, resetsInMs: number, grant = 95) => f.store.recordUsage('openai-api', [
+    { pool: 'prepaid', window: 'grant', remaining_percent: grant, resets_at: new Date(Date.now() + 20 * 24 * H).toISOString() },
+    { pool: 'prepaid', window: 'weekly', remaining_percent: remaining, resets_at: new Date(Date.now() + resetsInMs).toISOString() },
   ], 'test');
   const clear = () => f.store.db.prepare("UPDATE jobs SET status='cancelled'").run();
   // 90% of the week's budget left a day before it resets: it would lapse, so the API wins on allowance.
@@ -238,12 +238,16 @@ test('prepaid spend-down: an unused weekly grant budget joins the subscription b
   // An explicit cost=sub never reaches the paid route.
   assert.notEqual(f.auto({ ...ctx, cost: 'sub' }).route, 'openai-api');
   clear();
-  // Little left, or on pace: no spend-down.
+  f.store.setCooldown('claude', '2100-01-01T00:00:00.000Z', 'test');
+  // Weekly pacing is advisory. Even with little weekly allowance left, the grant can still be used.
   prepaid(10, 24 * H);
-  assert.notEqual(f.auto(ctx).route, 'openai-api');
+  assert.equal(f.auto(ctx).route, 'openai-api');
   clear();
   prepaid(20, 24 * H);
-  assert.notEqual(f.auto(ctx).route, 'openai-api', '20% left a day before reset is on pace');
+  assert.equal(f.auto(ctx).route, 'openai-api');
+  clear();
+  prepaid(90, 24 * H, 0);
+  assert.equal(f.auto(ctx).route, 'codex', 'exhausted grant falls back to Codex');
   clear();
   // A stale reading never qualifies.
   prepaid(90, 24 * H);
@@ -257,12 +261,12 @@ test('prepaid spend-down: an unused weekly grant budget joins the subscription b
   // Edit jobs never spend down.
   assert.notEqual(f.auto({ ...ctx, mode: 'edit' }).route, 'openai-api');
   clear();
-  // Only the weekly row decides: a grant about to lapse does not qualify a weekly budget that is on pace.
+  // A grant that has eligible credit wins even when the weekly budget is on pace.
   f.store.recordUsage('openai-api', [
     { pool: 'prepaid', window: 'grant', remaining_percent: 60, resets_at: new Date(Date.now() + 12 * H).toISOString() },
     { pool: 'prepaid', window: 'weekly', remaining_percent: 65, resets_at: new Date(Date.now() + 96 * H).toISOString() },
   ], 'test');
-  assert.notEqual(f.auto(ctx).route, 'openai-api');
+  assert.equal(f.auto(ctx).route, 'openai-api');
   clear();
   // A caller's partial spend fields cannot raise the ceiling; a smaller ceiling is kept.
   prepaid(90, 24 * H);
@@ -272,10 +276,69 @@ test('prepaid spend-down: an unused weekly grant budget joins the subscription b
   clear();
   assert.equal(f.auto({ ...ctx, max_cost_usd: '0.506' }).options.max_cost_usd, '0.50', 'never rounded up');
   clear();
+  const limited = f.auto({ ...ctx, max_cost_usd: '0.01' });
+  assert.notEqual(limited.route, 'openai-api');
+  assert.ok(!limited.options.auto.considered.includes('openai-api'));
+  clear();
   assert.throws(() => f.auto({ ...ctx, max_cost_usd: '0' }), /max_cost_usd/);
   assert.equal(f.auto(ctx).options.cost_class, 'omitted');
   clear();
+  assert.equal(f.auto({ ...ctx, route: 'codex' }).route, 'codex');
+  clear();
   assert.equal(f.auto({ ...ctx, cost: 'sub' }).options.cost_class, 'sub');
+  fs.writeFileSync(path.join(f.repo, 'a.md'), 'context '.repeat(600));
+  assert.throws(() => f.auto({ ...ctx, cost: 'sub', prompt: 'x'.repeat(199500), protocol: 'air' }),
+    { code: 'NO_ELIGIBLE_ROUTE', message: /prompt_size/ });
+});
+
+test('auto routes prefer Antigravity over eligible Gemini API spend-down', t => {
+  const f = fixture(t);
+  for (const route of ['antigravity', 'gemini-api']) {
+    f.store.recordProbe(adapter(route)!.capabilities, { state: 'verified', cliVersion: '1.0' });
+  }
+  for (const route of ['claude', 'codex']) {
+    f.store.setCooldown(route, '2100-01-01T00:00:00.000Z', 'test');
+  }
+  f.store.recordUsage('gemini-api', [{ pool: 'prepaid', window: 'weekly', remaining_percent: 95,
+    resets_at: new Date(Date.now() + 6 * H).toISOString() }], 'test');
+  fs.writeFileSync(path.join(f.repo, 'evidence.md'), 'Evidence');
+  const context = { context_refs: ['file:evidence.md'] };
+
+  const preferred = f.auto(context);
+  assert.equal(preferred.route, 'antigravity');
+  assert.deepEqual(preferred.options.auto.considered.slice(0, 2), ['antigravity', 'gemini-api']);
+
+  f.store.setCooldown('antigravity', '2100-01-01T00:00:00.000Z', 'test');
+  const fallback = f.auto(context);
+  assert.equal(fallback.route, 'gemini-api');
+  assert.equal(fallback.options.spend_down, true);
+});
+
+test('an auto-routed OpenAI API job falls back once to Codex only after definitive credit refusal', t => {
+  const f = fixture(t);
+  const file = path.join(f.repo, 'answer.md');
+  fs.writeFileSync(file, 'Original evidence');
+  f.store.setCooldown('claude', '2100-01-01T00:00:00.000Z', 'test');
+  f.store.recordUsage('openai-api', [{ pool: 'prepaid', window: 'grant', remaining_percent: 80,
+    resets_at: new Date(Date.now() + 24 * H).toISOString() }], 'test');
+  const ctx = { context_refs: ['file:answer.md'] };
+  const api = f.auto(ctx);
+  assert.equal(api.route, 'openai-api');
+  f.store.updateJob(api.id, { status: 'needs_review', error: 'HELPER_OUTCOME_UNCLEAR' });
+  assert.equal(f.store.jobRecord(api.id)?.options.next, undefined);
+  fs.writeFileSync(file, 'New evidence must not replace the original');
+  const refusal = { status: 'failed', error: 'HELPER_FAILED: insufficient_quota', helper_job_id: 'fixture-quota-rejection', cost_usd: '0' };
+  f.store.updateJob(api.id, refusal);
+  const done = f.store.jobRecord(api.id)!;
+  const fallback = f.store.jobRecord(done.options.next)!;
+  assert.equal(fallback.route, 'codex');
+  assert.equal(fallback.options.cost_class, 'sub');
+  assert.equal(fallback.options.ctx_artifact, api.options.ctx_artifact);
+  f.store.updateJob(api.id, refusal);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM jobs WHERE repair_of=?').get(api.id)?.n, 1);
+  const explicit = f.auto({ ...ctx, route: 'openai-api', cost: 'paid', max_cost_usd: '2', purpose: 'Explicit test', deliverable: 'Test reply' });
+  f.store.updateJob(explicit.id, refusal);
+  assert.equal(f.store.jobRecord(explicit.id)?.options.next, undefined);
 });
 
 test('the paced-window preference applies only to the prepaid pool', () => {

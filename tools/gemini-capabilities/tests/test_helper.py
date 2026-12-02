@@ -122,9 +122,91 @@ class HelperTests(unittest.TestCase):
         with patch("gemini_capabilities.cli.now_utc", return_value=datetime(2026, 11, 25, tzinfo=timezone.utc)):
             result = self.helper.invoke(self.request())
         self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["model"], "m")
+        self.assertIsNone(result["served_model"])
         # 1000 input at $2/M + 150 output (incl. thinking) at $10/M = 0.0035
         self.assertEqual(result["cost_usd"], "0.0035")
         self.assertEqual(self.helper.ledger.job("j1")["actual_usd"], "0.0035")
+
+    def project_request(self, **extra):
+        return self.request(timeout_ms=120000, max_turns=2, project_tools=[
+            {"name": name, "description": "test tool", "parametersJsonSchema": {"type": "object"}}
+            for name in ("read_file", "grep", "list_dir")], **extra)
+
+    def test_project_conversation_keeps_signature_and_settles_one_reservation(self):
+        part = {"functionCall": {"name": "read_file", "args": {"path": "docs/example.md"}, "id": "c1"},
+                "thoughtSignature": "exact-signature"}
+        usage = {"promptTokenCount": 1000, "candidatesTokenCount": 100, "thoughtsTokenCount": 50}
+        requests = []
+        counts = []
+
+        def opener(request, timeout):
+            body = json.loads(request.data)
+            if request.full_url.endswith(":countTokens"):
+                counts.append(body["generateContentRequest"])
+                return Reply({"totalTokens": 1000})
+            requests.append(body)
+            self.assertEqual(self.helper.ledger.job("j1")["status"], "submitting")
+            parts = [part] if len(requests) == 1 else [{"text": "answer"}]
+            return Reply({"candidates": [{"content": {"parts": parts}, "finishReason": "STOP"}],
+                          "modelVersion": "tool-model" if len(requests) == 1 else "answer-model",
+                          "usageMetadata": usage})
+
+        self.helper.opener = opener
+        calls = []
+        with patch("gemini_capabilities.project_session.now_utc", return_value=datetime(2026, 11, 25, tzinfo=timezone.utc)):
+            result = self.helper.invoke(self.project_request(), lambda name, args: calls.append((name, args)) or "read result")
+        self.assertEqual(calls, [("read_file", {"path": "docs/example.md"})])
+        self.assertEqual(requests[1]["contents"][1]["parts"], [part])
+        self.assertEqual(requests[1]["contents"][2]["parts"], [{"functionResponse": {
+            "name": "read_file", "id": "c1", "response": {"result": "read result"}}}])
+        self.assertEqual(requests[1]["toolConfig"]["functionCallingConfig"]["mode"], "NONE")
+        self.assertEqual([{"model": "models/m", **body} for body in requests], counts)
+        self.assertEqual(result["text"], "answer")
+        self.assertEqual(result["served_model"], "answer-model")
+        self.assertEqual(result["cost_usd"], "0.007")
+        self.assertEqual(result["usage"]["promptTokenCount"], 2000)
+        self.assertEqual(result["usage"]["cachedContentTokenCount"], 0)
+        self.assertEqual(self.helper.lookup("j1")["result"], result)
+
+    def test_project_conversation_stops_when_followup_cannot_fit_its_ceiling(self):
+        calls = []
+        def opener(request, timeout):
+            if request.full_url.endswith(":countTokens"):
+                return Reply({"totalTokens": 100 if not calls else 1_000_000})
+            calls.append(request.full_url)
+            return Reply({"candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "list_dir", "args": {"path": "."}}}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10}})
+
+        self.helper.opener = opener
+        result = self.helper.invoke(self.project_request(), lambda *_: "fixture")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["finish_reason"], "PROJECT_JOB_CAP_EXCEEDED")
+        self.assertGreater(float(self.helper.ledger.job("j1")["actual_usd"]), 0)
+
+    def test_project_conversation_holds_reservation_when_followup_is_uncertain(self):
+        calls = []
+        def generate(request):
+            calls.append(request.full_url)
+            if len(calls) == 2:
+                raise TimeoutError()
+            return Reply({"candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "grep", "args": {"path": ".", "text": "test"}}}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10}})
+
+        self.helper.opener = opener_with(generate)
+        result = self.helper.invoke(self.project_request(), lambda *_: "fixture")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["status"], "uncertain")
+        self.assertGreater(float(result["known_cost_usd"]), 0)
+        saved = self.helper.ledger.job("j1")
+        self.assertEqual(saved["status"], "uncertain")
+        self.assertIsNone(saved["actual_usd"])
+        self.assertEqual(saved["usage"]["knownProjectCostUsd"], result["known_cost_usd"])
+        with self.assertRaises(HelperError):
+            self.helper.invoke(self.project_request(), lambda *_: "fixture")
+        self.assertEqual(len(calls), 2)
 
     def test_reservation_counts_tokens_and_the_higher_scheduled_price(self):
         at = datetime(2026, 11, 25, tzinfo=timezone.utc)
@@ -158,10 +240,10 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "monthly_budget_exhausted")
 
     def test_charges_near_a_new_snapshot_still_count(self):
-        self.helper.invoke(self.request(job="before"))
+        result = self.helper.invoke(self.request(job="before"))
         self.helper.refresh_funding(snapshot(window="w2", verified=iso(datetime.now(timezone.utc))))
         # Charged within the billing lag before the new observation: still subtracted from the new balance.
-        self.assertEqual(self.helper.ledger.credits()["spent_since_snapshot_usd"], "0.0035")
+        self.assertEqual(self.helper.ledger.credits()["spent_since_snapshot_usd"], result["cost_usd"])
 
     def test_expired_stale_or_rekeyed_funding_blocks(self):
         self.helper.refresh_funding(snapshot(window="w2", expires="2026-01-01", verified=iso(datetime.now(timezone.utc))))
@@ -231,8 +313,70 @@ class HelperTests(unittest.TestCase):
         weekly = self.helper.ledger.credits()["weekly_budget"]
         self.assertEqual(weekly["weekly_limit_usd"], "2.333333")
         self.assertEqual(weekly["available_for_new_requests_usd"], "2.333333")
-        self.helper.invoke(self.request(job="w1"))
-        self.assertEqual(self.helper.ledger.credits()["weekly_budget"]["available_for_new_requests_usd"], "2.329833")
+        result = self.helper.invoke(self.request(job="w1"))
+        remaining = self.helper.ledger.credits()["weekly_budget"]["available_for_new_requests_usd"]
+        self.assertAlmostEqual(float(remaining), float(weekly["weekly_limit_usd"]) - float(result["cost_usd"]), places=6)
+
+    def test_ac_provider_cutoff_uses_provider_billing_and_stays_bound_to_the_key(self):
+        self.assertEqual(self.run_cli("enable-ac-billing")[0], 0)
+        self.helper.policy["monthly_target_usd"] = "0"
+        for index, record in enumerate((None, snapshot(verified="2026-01-01T00:00:00Z"),
+                                        snapshot(expires="2026-01-01"), snapshot(balance="0"))):
+            with self.helper.ledger._db(True) as db:
+                self.helper.ledger._put(db, "funding", record)
+            self.assertEqual(self.helper.invoke(self.request(job=f"case-{index}"), ac_job=True)["status"], "completed")
+        with self.assertRaises(HelperError):
+            self.helper.invoke(self.request(job="direct"))
+        self.helper.opener = raising(lambda r: urllib.error.HTTPError(r.full_url, 429, "throttled", {}, None))
+        with self.assertRaises(HelperError):
+            self.helper.invoke(self.request(job="throttled"), ac_job=True)
+        self.assertEqual(self.helper.status(ac_job=True)["status"], "ready")
+        self.helper.opener = raising(lambda r: urllib.error.HTTPError(r.full_url, 402, "billing refusal", {}, None))
+        with self.assertRaises(HelperError):
+            self.helper.invoke(self.request(job="refused"), ac_job=True)
+        self.assertEqual(self.helper.ledger.job("refused")["actual_usd"], "0")
+        reopened = cli.Helper(self.temp.name, self.helper.policy, REGISTRY, opener=OK)
+        self.assertEqual(reopened.status(ac_job=True)["blockers"], ["http_402"])
+        with patch.object(api, "count_tokens") as count:
+            with self.assertRaises(HelperError):
+                reopened.invoke(self.request(job="paused"), ac_job=True)
+            count.assert_not_called()
+        self.assertEqual(self.run_cli("enable-ac-billing")[0], 0)
+        self.helper.save_key(OTHER_KEY)
+        self.assertEqual(self.helper.status(ac_job=True)["blockers"], ["billing_target_changed"])
+
+    def test_ac_billing_refusal_after_a_billed_project_turn_keeps_its_charge(self):
+        self.assertEqual(self.run_cli("enable-ac-billing")[0], 0)
+        generates = []
+
+        def generate(request):
+            generates.append(request)
+            if len(generates) > 1:
+                raise urllib.error.HTTPError(request.full_url, 402, "billing refusal", {}, None)
+            return Reply({"candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "list_dir", "args": {"path": "."}}}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10}})
+
+        self.helper.opener = opener_with(generate)
+        result = self.helper.invoke(self.project_request(), lambda *_: "files", ac_job=True)
+        self.assertEqual((result["status"], result["error_code"]), ("failed", "http_402"))
+        self.assertEqual(len(generates), 2)
+        self.assertGreater(float(result["cost_usd"]), 0)
+        self.assertEqual(self.helper.ledger.job("j1")["actual_usd"], result["cost_usd"])
+        self.assertEqual(self.helper.status(ac_job=True)["blockers"], ["http_402"])
+
+    def test_token_count_billing_refusal_pauses_without_a_reservation(self):
+        self.assertEqual(self.run_cli("enable-ac-billing")[0], 0)
+        self.helper.opener = lambda request, timeout: (_ for _ in ()).throw(
+            urllib.error.HTTPError(request.full_url, 402, "billing refusal", {}, io.BytesIO()))
+        with self.assertRaises(HelperError) as refused:
+            self.helper.invoke(self.request(), ac_job=True)
+        self.assertEqual(refused.exception.code, "http_402")
+        self.assertEqual(self.helper.ledger.open_jobs(), [])
+        with self.assertRaises(HelperError) as lookup:
+            self.helper.ledger.job("j1")
+        self.assertEqual(lookup.exception.code, "job_unknown")
+        self.assertEqual(self.helper.status(ac_job=True)["blockers"], ["http_402"])
 
     def test_redirects_are_refused(self):
         request = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models", headers={"x-goog-api-key": FAKE_KEY})

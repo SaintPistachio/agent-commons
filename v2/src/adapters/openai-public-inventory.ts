@@ -10,6 +10,7 @@ const DOCS = 'https://developers.openai.com/api/docs';
 const INDEX = DOCS + '/models/all';
 const REALTIME = 'https://developers.openai.com/api/reference/resources/realtime/client-events';
 const ID = /^[a-z0-9][a-z0-9._-]{1,127}$/;
+const GENERAL_TEXT = /^gpt-[0-9]+(?:\.[0-9]+)*(?:-(?:astra|sol|terra|luna|mini|nano|pro|codex(?:-mini|-max)?))?$/;
 const LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto']);
 const MAX_AGE = 26 * 60 * 60 * 1000; // Daily collection plus time for transient retries.
 
@@ -34,6 +35,7 @@ interface Inventory {
   models?: PublicModel[];
   project?: ProjectObservation;
   excluded?: string[];
+  speechReplacement?: string;
 }
 
 const statusFile = (home: string) => path.join(home, 'openai-public-inventory.json');
@@ -54,18 +56,23 @@ function markedLevels(text: string): string[] {
   return [...new Set([...text.matchAll(/\x60"?([a-z]+)"?\x60/g)].map(match => match[1]).filter(level => LEVELS.has(level)))];
 }
 
-export function publicModelIds(index: string, deprecations: string): { ids: string[]; excluded: string[] } {
+export function publicModelIds(index: string, deprecations: string): { ids: string[]; excluded: string[]; speechReplacement?: string } {
   if (!/^## Upcoming deprecations/m.test(deprecations)) throw new Error('unrecognized OpenAI deprecations document');
   const excluded = new Set<string>();
+  let speechReplacement: string | undefined;
   for (const line of deprecations.split(/\r?\n/)) {
     const cells = line.trim().split('|');
     // Only the affected item is in column two; column four can name a replacement.
     if (cells.length < 5 || !/^\s*\*{0,2}[A-Z][a-z]{2} \d/.test(cells[1])) continue;
-    for (const [, model] of cells[2].matchAll(/\x60([a-z0-9._-]+)\x60/g)) excluded.add(model);
+    for (const [, model] of cells[2].matchAll(/\x60([a-z0-9._-]+)\x60/g)) {
+      excluded.add(model);
+      if (model === 'gpt-4o-mini-tts') speechReplacement = cells[4].match(/\x60([a-z0-9._-]+)\x60/)?.[1];
+    }
   }
   if (!excluded.size) throw new Error('empty OpenAI deprecations table');
   const ids = new Set<string>();
   let section = '';
+  const hasFlagships = /^## Flagship models\s*$/im.test(index);
   for (const line of index.split(/\r?\n/)) {
     const heading = /^## (.+)$/.exec(line);
     if (heading) section = heading[1];
@@ -73,6 +80,8 @@ export function publicModelIds(index: string, deprecations: string): { ids: stri
     const model = /\/api\/docs\/models\/([a-z0-9._-]+?)(?:\.md)?(?=[)#? \t])/.exec(line)?.[1];
     if (!model || !ID.test(model) || !model.includes('-')) continue;
     if (/daybreak|trusted access|life sciences|deprecated/i.test(section) || isRestrictedOpenAIModel(model) ||
+        /-(?:20[0-9]{2}-[0-9]{2}-[0-9]{2})$/.test(model) ||
+        (hasFlagships && /^More models$/i.test(section) && GENERAL_TEXT.test(model)) ||
         /\): Older embedding model\b/i.test(line)) {
       excluded.add(model);
     } else if (section && !/open-weight|chatgpt models/i.test(section)) {
@@ -86,7 +95,9 @@ export function publicModelIds(index: string, deprecations: string): { ids: stri
     throw new Error('incomplete or unrecognized OpenAI model index');
   const current = [...ids].filter(model => !excluded.has(model));
   for (const model of current) if (supersededBy(model, current)) excluded.add(model);
-  return { ids: current.filter(model => !excluded.has(model)), excluded: [...excluded].sort() };
+  const active = current.filter(model => !excluded.has(model));
+  return { ids: active, excluded: [...excluded].sort(),
+    ...(speechReplacement && active.includes(speechReplacement) ? { speechReplacement } : {}) };
 }
 
 export function documentedModel(model: string, markdown: string, realtime: string, image: string, reasoning = ''): PublicModel {
@@ -152,7 +163,7 @@ export async function refreshPublicInventory(home: string, root: string, helper:
           fetchDocsPage(fetchFn, REALTIME), fetchDocsPage(fetchFn, DOCS + '/guides/image-generation'),
           fetchDocsPage(fetchFn, DOCS + '/guides/latest-model'),
         ]);
-        const { ids, excluded } = publicModelIds(index, deprecated);
+        const { ids, excluded, speechReplacement } = publicModelIds(index, deprecated);
         const models: PublicModel[] = [];
         const missed: string[] = [];
         for (let offset = 0; offset < ids.length; offset += 6) {
@@ -166,11 +177,11 @@ export async function refreshPublicInventory(home: string, root: string, helper:
           }));
         }
         if (!models.length) throw new Error('no OpenAI model pages could be verified');
-        return { models: models.sort((a, b) => a.model.localeCompare(b.model)), excluded,
+        return { models: models.sort((a, b) => a.model.localeCompare(b.model)), excluded, speechReplacement,
           documentation: { attempted: at, observed: missed.length ? previous.documentation?.observed : at,
             error: missed.length ? 'Model pages unavailable: ' + missed.sort().join(', ') : undefined } };
       } catch (error) {
-        return { models: previous.models, excluded: previous.excluded,
+        return { models: previous.models, excluded: previous.excluded, speechReplacement: previous.speechReplacement,
           documentation: { attempted: at, observed: previous.documentation?.observed, error: message(error) } };
       }
     })(),
@@ -224,6 +235,7 @@ export function openAIPublicModelLines(home: string, root: string, routable: Rea
     const use = routable.has(row.model) ? 'Responses job' : row.model === 'text-embedding-3-small' ? 'central helper only' : 'inventory only';
     return '  PUBLIC ' + row.model + '; ' + use + '; project ' + visibility + '; endpoints ' + row.endpoints.join(', ') +
       '; ' + (row.efforts.length ? 'reasoning effort ' + row.efforts.join(', ') : 'no documented effort setting') +
-      (row.quality.length ? '; image quality ' + row.quality.join(', ') : '');
+      (row.quality.length ? '; image quality ' + row.quality.join(', ') : '') +
+      (row.model === snapshot.speechReplacement ? '; OpenAI replacement for legacy text-to-speech models' : '');
   });
 }

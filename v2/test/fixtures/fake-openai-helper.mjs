@@ -34,6 +34,8 @@ if (command === 'invoke') {
     if (step.sleep) setTimeout(answer, step.sleep); else answer();
   } else {
   const input = request.payload.input;
+  if (input.includes('INCOMPLETE-TOKENS-FIXTURE')) reply({ status: 'incomplete', job_id: 'hj-limited', cost_usd: '0.020000',
+    output: { text: 'One confirmed finding before the limit.', incomplete_details: { reason: 'max_output_tokens' } } }, 2);
   if (input.includes('PATCH-UNCERTAIN-FIXTURE')) reply({ status: 'uncertain', job_id: 'hj-uncertain' }, 2);
   const patch = patchResponse(input);
   if (patch) reply({ status: 'completed', job_id: 'hj-' + request.external_request_id.slice(0, 8), output: patch,

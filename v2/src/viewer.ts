@@ -1,14 +1,19 @@
+import { ANTIGRAVITY_RECEIPT_SOURCE } from './adapters/antigravity-receipt.ts';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { CodexResetSummary, UsageDiagnostic, UsageWindow } from './adapters/types.ts';
 import { codexExpiringResets } from './adapters/codex-limits.ts';
 import { downsamplePoints, formatCompactDuration, formatPaceSummary, windowLengthMs, windowPace, type UsageHistoryCycle } from './allowance.ts';
 import { git } from './adapters/shared.ts';
-import { realDirectory, same } from './context.ts';
+import { realDirectory, same, redactSecrets } from './context.ts';
 import { commitAt, prerequisiteIssues, type EditBase, type TaskDependency } from './task-prerequisites.ts';
+import { diffSectionLabel, diffSections, SAVED_DIFF_LIMIT, utf8Prefix } from './saved-diff.ts';
+import { isOutputLimited } from './repair.ts';
+import { sealedGroupResult } from './group-review.ts';
+import { paidAttemptBilling, recordedUsd, summarizeWorkloadUsage, WORKLOAD_PROMPT_COLUMNS, WORKLOAD_TOKEN_COLUMNS, type WorkloadUsageReport } from './workload-usage.ts';
 
 /**
  * Read-only room viewer. It opens the service database read-only (SQLite WAL lets it read while the service writes),
@@ -18,6 +23,7 @@ import { commitAt, prerequisiteIssues, type EditBase, type TaskDependency } from
 
 type Row = Record<string, any>;
 const MAX_EMBED = 300 * 1024;
+const ACTIVITY_PAGE_SIZE = 30;
 const VIEWER_PORT = 4728;
 export { VIEWER_PORT };
 
@@ -65,11 +71,15 @@ export function listRooms(db: DatabaseSync): RoomSummary[] {
 
 export interface ArtifactRef { handle: string; id: string; name: string; kind: string; bytes: number; created_at: string; actor: string; used_by: string[] }
 export interface JobView {
+  reasoningMode: string | null; reportedReasoningMode: string | null; reasoningModeSource: string | null;
   handle: string; id: string; round: number | null; seat: string | null; route: string; mode: string; model: string | null; effort: string | null;
   status: string; verdict: string | null; confidence: number | null; summary: string | null; turns: number | null;
   created_at: string; started_at: string | null; finished_at: string | null; cost_usd: number | null; tokens_in: number | null; tokens_out: number | null;
   error: string | null; prompt: string; result: string | null; created_by: string; ctx: string[]; ctx_artifact: string | null; ctx_chars: number | null;
   outcomes: Array<{ kind: string; detail: string | null; actor: string; at: string }>; message: string | null;
+  acpModelSource?: 'configured' | 'requested' | 'execution record';
+  usage?: { cached: number | null; uncached: number | null; reasoning: number | null; samples: number | null;
+    sent: number | null; runtime: number | null; effortReported: boolean };
 }
 export interface MessageView { handle: string; sender: string; type: string; body: string; confidence: number | null; evidence: string[]; reply_to: string | null; created_at: string }
 export interface RoomView {
@@ -77,21 +87,32 @@ export interface RoomView {
   mode: string | null; round: number; max_rounds: number | null; room_status: string | null; seats: Row[];
   project: { handle: string | null; name: string }; task: string | null; created_at: string; closed_at: string | null;
   messages: MessageView[]; jobs: JobView[]; artifacts: ArtifactRef[]; events: Array<{ action: string; actor: string; at: string }>;
+  workloads?: Array<{ number: number; name: string; phase: string; brief: string; revision: string | null; outcome: string | null;
+    evidence: string | null; notes: string[]; quorum?: number; discussionEffort?: string; awaitingClarification?: boolean;
+    recommendation?: { job: string; text: string }; usage?: WorkloadUsageReport }>;
 }
 
 export function loadRoom(db: DatabaseSync, ref: string): RoomView | null {
   const d = byHandle(db, 'discussions', 'g', ref);
   if (!d) return null;
   const project = db.prepare('SELECT id,name FROM projects WHERE id=?').get(d.project_id) as Row | undefined;
-  const jobRows = db.prepare('SELECT * FROM jobs WHERE room_id=? ORDER BY room_round, seq').all(d.id) as Row[];
+  const workloadRows = d.room_mode === 'whole'
+    ? db.prepare('SELECT * FROM group_workloads WHERE room_id=? ORDER BY number').all(d.id) as Row[] : undefined;
+  const jobRows = db.prepare('SELECT * FROM jobs WHERE room_id=? AND project_id=? ORDER BY room_round, seq').all(d.id, d.project_id) as Row[];
+  const usageJobs = new Map<string, Parameters<typeof summarizeWorkloadUsage>[0]>();
+  for (const workload of workloadRows ?? []) if (workload.phase === 'done') usageJobs.set(workload.id, []);
   const jobHandle = new Map(jobRows.map(j => [j.id, 'j' + j.seq]));
   const toJob = (e: string) => jobHandle.get(e) ?? (UUID.test(e) ? seqHandle(db, 'jobs', 'j', e) ?? e : e);
   const messages: MessageView[] = (db.prepare('SELECT * FROM messages WHERE discussion_id=? ORDER BY seq').all(d.id) as Row[]).map(m => ({
     handle: 'm' + m.seq, sender: m.sender_id, type: m.type, body: m.body, confidence: m.confidence ?? null,
     evidence: (parse(m.evidence, []) as string[]).map(toJob), reply_to: seqHandle(db, 'messages', 'm', m.reply_to), created_at: m.created_at,
   }));
+  const roomJobByHandle = new Map(jobRows.map(j => ['j' + j.seq, j]));
   const postOf = new Map<string, string>();
-  for (const m of messages) for (const e of m.evidence) if (!postOf.has(e)) postOf.set(e, m.handle);
+  for (const message of messages) for (const handle of message.evidence) {
+    const job = roomJobByHandle.get(handle), seat = job && parse(job.options, {}).seat;
+    if (seat && message.type === 'post' && message.sender === `seat:${seat}` && !postOf.has(handle)) postOf.set(handle, message.handle);
+  }
 
   const artifacts = new Map<string, ArtifactRef>();
   const addArtifact = (id: string, user: string) => {
@@ -99,7 +120,7 @@ export function loadRoom(db: DatabaseSync, ref: string): RoomView | null {
     if (!a) return null;
     const handle = shortId(db, 'a', a.id) ?? a.id;
     const known: ArtifactRef = artifacts.get(handle) ?? { handle, id: a.id, name: a.name, kind: a.kind, bytes: a.bytes, created_at: a.created_at, actor: a.actor_id, used_by: [] as string[] };
-    if (!known.used_by.includes(user)) known.used_by.push(user);
+    if (user && !known.used_by.includes(user)) known.used_by.push(user);
     artifacts.set(handle, known);
     return handle;
   };
@@ -111,6 +132,7 @@ export function loadRoom(db: DatabaseSync, ref: string): RoomView | null {
 
   const jobs: JobView[] = jobRows.map(j => {
     const options = parse(j.options, {});
+    const sealed = sealedGroupResult(options);
     const handle = 'j' + j.seq;
     const ctx: string[] = Array.isArray(options.ctx) ? options.ctx.map(String) : [];
     for (const c of ctx) {
@@ -122,25 +144,52 @@ export function loadRoom(db: DatabaseSync, ref: string): RoomView | null {
     for (const key of ['output_artifact', 'transcript_artifact']) if (typeof options[key] === 'string') addArtifact(options[key], handle);
     const outcomes = (db.prepare('SELECT kind,detail,actor_id,created_at FROM job_outcomes WHERE job_id=? ORDER BY id').all(j.id) as Row[])
       .map(o => ({ kind: o.kind, detail: o.detail ?? null, actor: o.actor_id, at: o.created_at }));
+    usageJobs.get(options.workload)?.push({
+      handle, seat: options.seat ?? null, route: j.route, status: j.status, prompt: j.prompt,
+      started_at: j.started_at, helper_job_id: j.helper_job_id, error: j.error,
+      tokens_in: j.tokens_in, tokens_out: j.tokens_out, cost_usd: j.cost_usd, options,
+      usableReview: j.status === 'completed' && !sealed && outcomes.some(o => o.kind === 'consult_verdict' && o.detail && o.detail !== 'none'),
+    });
+    const acp = options.cli?.transport === 'acp';
+    const verified = acp && options.model_evidence?.source === ANTIGRAVITY_RECEIPT_SOURCE
+      && options.model_evidence.served_model === j.reported_model && !!j.reported_model;
+    const configured = acp ? options.model_evidence?.configured_model : null;
     return {
       handle, id: j.id, round: j.room_round ?? null, seat: options.seat ?? null, route: j.route, mode: j.mode,
-      model: j.reported_model ?? j.resolved_model ?? j.model ?? null, effort: j.resolved_eff ?? j.effort ?? null, status: j.status,
-      verdict: j.consult_verdict ?? options.air?.verdict ?? null, confidence: typeof options.air?.p === 'number' ? options.air.p : null,
-      summary: options.air?.summary ?? null, turns: j.turns ?? null, created_at: j.created_at, started_at: j.started_at ?? null,
+      model: (acp && !verified ? configured : j.reported_model) ?? j.resolved_model ?? j.model ?? null,
+      reasoningMode: options.reasoning_mode === 'pro' || options.reasoning_mode === 'standard' ? options.reasoning_mode : null,
+      reportedReasoningMode: options.reported_reasoning_mode === 'pro' || options.reported_reasoning_mode === 'standard' ? options.reported_reasoning_mode : null,
+      reasoningModeSource: typeof options.reasoning_mode_source === 'string' ? options.reasoning_mode_source : null,
+      effort: (acp && !verified ? options.model_evidence?.configured_effort : options.reported_effort) ?? j.resolved_eff ?? j.effort ?? null,
+      ...(acp ? { acpModelSource: verified ? 'execution record' as const : configured ? 'configured' as const : 'requested' as const } : {}),
+      status: j.status,
+      verdict: sealed ? null : j.consult_verdict ?? options.air?.verdict ?? null, confidence: !sealed && typeof options.air?.p === 'number' ? options.air.p : null,
+      summary: sealed ? null : options.air?.summary ?? null, turns: j.turns ?? null, created_at: j.created_at, started_at: j.started_at ?? null,
       finished_at: j.finished_at ?? null, cost_usd: j.cost_usd ?? null, tokens_in: j.tokens_in ?? null, tokens_out: j.tokens_out ?? null,
-      error: j.error ?? null, prompt: j.prompt, result: j.result ?? null, created_by: j.created_by, ctx, ctx_artifact: ctxArtifact,
+      error: j.error ?? null, prompt: j.prompt, result: sealed ? null : j.result ?? null, created_by: j.created_by, ctx, ctx_artifact: ctxArtifact,
       ctx_chars: typeof options.ctx_chars === 'number' ? options.ctx_chars : null, outcomes, message: postOf.get(handle) ?? null,
+      ...(options.workload ? { usage: { cached: options.usage_detail?.cached_input ?? null, uncached: options.usage_detail?.uncached_input ?? null,
+        reasoning: options.usage_detail?.reasoning ?? null, samples: options.usage_detail?.samples ?? null,
+        sent: options.sent_prompt_chars ?? null, runtime: j.latency_ms ?? null, effortReported: !!options.reported_effort } } : {}),
     };
   });
   const events = (db.prepare('SELECT action,actor_id,created_at FROM events WHERE entity_id=? ORDER BY seq').all(d.id) as Row[])
     .map(e => ({ action: e.action, actor: e.actor_id, at: e.created_at }));
+  const workloads = workloadRows?.map(w => ({
+      number: w.number, name: w.name, phase: w.phase, brief: w.brief, revision: w.revision ?? null, outcome: w.outcome ?? null,
+      evidence: addArtifact(w.evidence_id, ''), notes: parse(w.state, {}).notes ?? [],
+      quorum: parse(w.state, {}).quorum, discussionEffort: parse(w.state, {}).discussionEffort,
+      recommendation: parse(w.state, {}).recommendation,
+      awaitingClarification: !!parse(w.state, {}).clarification,
+      usage: w.phase === 'done' ? summarizeWorkloadUsage(usageJobs.get(w.id) ?? []) : undefined,
+    }));
   return {
     handle: 'g' + d.seq, id: d.id, subject: d.subject, question: d.question, owner: d.owner, status: d.status, outcome: d.outcome ?? null,
     mode: d.room_mode ?? null, round: Number(d.round ?? 0), max_rounds: d.max_rounds ?? null, room_status: d.room_status ?? null,
     seats: parse(d.seats, []), project: { handle: shortId(db, 'p', d.project_id), name: project?.name ?? d.project_id },
     task: seqHandle(db, 'tasks', 't', d.task_id), created_at: d.created_at,
     closed_at: [...events].reverse().find(e => e.action === 'discussion_close')?.at ?? null,
-    messages, jobs, artifacts: [...artifacts.values()], events,
+    messages, jobs, artifacts: [...artifacts.values()], events, workloads,
   };
 }
 
@@ -171,7 +220,7 @@ export function duration(start: string | null, end: string | null): string {
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 const kb = (bytes: number) => bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
-const ROUTE_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-api': 'OpenAI API' };
+const ROUTE_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'openai-api': 'OpenAI API', 'gemini-api': 'Gemini API' };
 const routeName = (route: string) => ROUTE_NAME[route] ?? route;
 const tone = (value: string | null) => {
   if (!value) return 'muted';
@@ -197,24 +246,42 @@ h2{font-size:1.1rem;margin:2rem 0 .75rem;padding-bottom:.35rem;border-bottom:1px
 .chip{display:inline-block;font-size:.8rem;padding:.1rem .55rem;border-radius:6px;background:var(--chip);margin:.1rem .25rem .1rem 0}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--code);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:12.5px/1.45 ui-monospace,Consolas,monospace;max-height:70vh;overflow:auto;margin:.5rem 0}
 details{margin:.35rem 0}summary{cursor:pointer;color:var(--accent);font-size:.88rem}
-.grid{display:grid;gap:12px}.round-label{font-weight:600;margin:1.25rem 0 .25rem}
+.grid{display:grid;gap:12px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;min-width:0}
 .card .top{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem;flex-wrap:wrap}.card .sum{margin:.45rem 0}
-.nav{display:flex;gap:.75rem;align-items:center;margin-bottom:1rem;border-bottom:1px solid var(--line);padding-bottom:.5rem}
+.nav{display:flex;flex-wrap:wrap;gap:.25rem .75rem;align-items:center;margin-bottom:1rem;border-bottom:1px solid var(--line);padding-bottom:.5rem}
 .nav a{text-decoration:none;padding:.2rem .65rem;border-radius:6px;font-size:.9rem;font-weight:600}
 .nav a.active{background:var(--chip);color:var(--text)}
 .quota-row{display:flex;align-items:center;gap:12px;margin:.55rem 0}
 .chart-svg{width:100%;height:auto;display:block;margin-top:.35rem;background:var(--code);border:1px solid var(--line);border-radius:8px}
 .alert{border-left:4px solid var(--warn);background:var(--warn-bg);padding:10px 14px;border-radius:8px;margin:.75rem 0}
 table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
-.msg{border-left:3px solid var(--line);padding:.25rem 0 .25rem .9rem;margin:.9rem 0}.msg .who{font-weight:600}
 .outcome{white-space:pre-wrap}.small{font-size:.82rem;color:var(--muted)}
+.reader{max-width:76ch;margin-inline:auto;overflow-wrap:anywhere}
+.reader h1{font-size:clamp(1.65rem,4vw,2.25rem);margin:.55rem 0 .5rem}
+.reader h2{margin:1.75rem 0 .55rem;padding:0;border:0}
+.reader h3{margin:1.25rem 0 .5rem}
+.reader a,.reader summary{text-underline-offset:.2em}
+.reader :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.reader :target{scroll-margin-top:1rem}
+.activity-list{list-style:none;margin:.75rem 0 0;padding:0;border-top:1px solid var(--line)}
+.activity-list li{padding:.8rem 0;border-bottom:1px solid var(--line)}
+.activity-list h2{font-size:1rem;margin:.13rem 0 .2rem}
+.activity-list p{margin:0;color:var(--muted)}
+.reader-links{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem 1rem;margin:.9rem 0}
+.reader-links a{display:inline-block;padding:.18rem 0}
+.reader-links [aria-current="page"]{font-weight:700;text-underline-offset:.3em}
+.reader-text{white-space:pre-wrap;margin:.45rem 0 .75rem}
+.transcript-post{padding:.75rem 0;border-bottom:1px solid var(--line)}
+.transcript-post .reader-text{margin-bottom:.15rem}
+.reader details{border-top:1px solid var(--line);padding:.6rem 0}
+.reader+footer{max-width:76ch;margin-inline:auto}
 @media (max-width:700px){.grid{grid-template-columns:1fr!important}th:nth-child(n+5),td:nth-child(n+5){display:none}}
 `;
 
 function page(title: string, body: string, note: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)}</title><style>${STYLE}</style></head><body><main>${body}<p class="small" style="margin-top:3rem">${esc(note)}</p></main></body></html>`;
+<title>${esc(title)}</title><style>${STYLE}</style></head><body><main>${body}<footer class="small" style="margin-top:3rem">${esc(note)}</footer></main></body></html>`;
 }
 
 export interface RenderOptions {
@@ -224,8 +291,8 @@ export interface RenderOptions {
   generatedAt?: string;
 }
 
-const navBar = (active: 'rooms' | 'status' | 'tasks', options: RenderOptions) => options.mode === 'live'
-  ? `<nav class="nav"><a href="/"${active === 'rooms' ? ' class="active"' : ''}>Rooms</a><a href="/tasks"${active === 'tasks' ? ' class="active"' : ''}>Tasks</a><a href="/status"${active === 'status' ? ' class="active"' : ''}>Status &amp; quota</a></nav>`
+const navBar = (active: 'rooms' | 'status' | 'tasks' | 'issues', options: RenderOptions) => options.mode === 'live'
+  ? `<nav class="nav" aria-label="Viewer"><a href="/"${active === 'rooms' ? ' class="active" aria-current="page"' : ''}>Activity</a><a href="/tasks"${active === 'tasks' ? ' class="active" aria-current="page"' : ''}>Tasks</a><a href="/issues"${active === 'issues' ? ' class="active" aria-current="page"' : ''}>Issues</a><a href="/status"${active === 'status' ? ' class="active" aria-current="page"' : ''}>Status</a></nav>`
   : '';
 
 export function renderProjectTasks(db: DatabaseSync, projectNumber?: number, baseJob?: string): string | null {
@@ -240,13 +307,13 @@ export function renderProjectTasks(db: DatabaseSync, projectNumber?: number, bas
   if (!project) return null;
   const tasks = db.prepare('SELECT * FROM tasks WHERE project_id=? ORDER BY seq').all(project.id) as Row[];
   const handles = new Map(tasks.map(task => [task.id, `t${task.seq}`]));
-  const editJobs = db.prepare(`SELECT seq,task_id,json_extract(options,'$.edit_base') revision
-    FROM jobs WHERE project_id=? AND mode='edit' AND task_id IS NOT NULL AND json_type(options,'$.edit_base')='text' ORDER BY seq DESC`)
+  const editJobs = db.prepare(`SELECT seq,task_id,coalesce(json_extract(options,'$.edit_base'),base_revision) revision
+    FROM jobs WHERE project_id=? AND mode='edit' AND task_id IS NOT NULL ORDER BY seq DESC`)
     .all(project.id) as Row[];
-  const selected = baseJob ? editJobs.find(job => `j${job.seq}` === baseJob) : undefined;
+  const selected = baseJob ? editJobs.find(job => `j${job.seq}` === baseJob && job.revision) : undefined;
   if (baseJob && !selected) return null;
-  const latest = new Map<string, number>();
-  for (const job of editJobs) if (!latest.has(job.task_id)) latest.set(job.task_id, job.seq);
+  const latest = new Map<string, Row>();
+  for (const job of editJobs) if (!latest.has(job.task_id)) latest.set(job.task_id, job);
   let base: EditBase | null = null;
   try {
     const root = project.approved_root && realDirectory(project.root ?? '');
@@ -268,7 +335,7 @@ export function renderProjectTasks(db: DatabaseSync, projectNumber?: number, bas
       return `<li>${label} ${esc(reason)}</li>`;
     }).join('');
     const job = latest.get(task.id);
-    const jobLink = job === undefined ? '' : `<a href="?base_job=j${job}#t${task.seq}">Check base of j${job}</a>`;
+    const jobLink = job === undefined ? '' : `<a href="/j/${job.seq}">Review j${job.seq}</a>${job.revision ? ` · <a href="?base_job=j${job.seq}#t${task.seq}">Check base of j${job.seq}</a>` : ''}`;
     return `<tr id="t${task.seq}"><td>t${task.seq}</td><td>${esc(task.title)}</td><td>${esc(task.owner ?? 'Unassigned')}</td>
 <td>${badge(task.status)}</td><td>${links ? `<ul>${links}</ul>` : ''}${jobLink}</td><td>${esc(task.next_action ?? '')}</td></tr>`;
   }).join('');
@@ -280,64 +347,218 @@ ${selected ? ` <a href="/p/${project.num}/tasks">Check project HEAD</a>` : ''}</
 <tbody>${rows || '<tr><td colspan="6">No tasks yet.</td></tr>'}</tbody></table></div>`, footer({ mode: 'live' }));
 }
 
-export function renderRoomList(rooms: RoomSummary[], options: RenderOptions): string {
-  const rows = rooms.map(r => `<tr><td><a href="/g/${esc(r.handle.slice(1))}">${esc(r.handle)}</a></td><td>${esc(r.subject)}</td>
-<td>${r.seats.length ? r.seats.map(s => `<span class="chip">${esc(s.seat)}: ${esc(routeName(s.route))}</span>`).join('') : '<span class="small">discussion</span>'}</td>
-<td>${badge(r.room_status ?? r.status)}${r.max_rounds ? ` <span class="small">r${r.round}/${r.max_rounds}</span>` : ''}</td>
-<td>${r.jobs} jobs, ${r.messages} posts</td><td>${esc(r.project)}</td><td class="small">${esc(when(r.created_at))}</td></tr>`).join('\n');
-  const body = `${navBar('rooms', options)}<div class="crumb">Agent Commons</div><h1>Rooms and discussions</h1>
-<p class="small">Read-only. Newest first. Select a room to see each seat's jobs, replies, artifacts and outcome.</p>
-<div class="panel" style="overflow-x:auto"><table><thead><tr><th>Room</th><th>Subject</th><th>Seats</th><th>Status</th><th>Activity</th><th>Project</th><th>Opened</th></tr></thead>
-<tbody>${rows || '<tr><td colspan="7">No rooms yet.</td></tr>'}</tbody></table></div>`;
-  return page('Agent Commons rooms', body, footer(options));
+const shortText = (value: string | null | undefined, limit: number) => {
+  const clean = redactSecrets(value ?? '').replace(/\s+/g, ' ').trim();
+  return clean.length > limit ? clean.slice(0, limit - 1).trimEnd() + '\u2026' : clean;
+};
+const statusLabel = (value: string) => ({
+  needs_review: 'Needs review', stepping: 'In progress', capped: 'Round limit reached', idle: 'Between rounds',
+} as Record<string, string>)[value] ?? value.replace(/^./, char => char.toUpperCase());
+const statusBadge = (value: string) => badge(value, statusLabel(value));
+const readingText = (value: string) => `<p class="reader-text">${esc(redactSecrets(value))}</p>`;
+
+type ActivityKind = 'all' | 'groups' | 'jobs';
+const activityKinds = { all: 'All', groups: 'Groups', jobs: 'Jobs' } as const;
+const activityHref = (kind: ActivityKind, number = 1) => {
+  const params = new URLSearchParams();
+  if (kind !== 'all') params.set('kind', kind);
+  if (number > 1) params.set('page', String(number));
+  return params.size ? '/?' + params : '/';
+};
+
+function renderActivity(db: DatabaseSync, kind: ActivityKind, number: number): string {
+  const rows = db.prepare(`WITH requested(kind) AS (VALUES (?)), recent AS (
+    SELECT 'groups' kind, d.seq, d.created_at FROM discussions d
+    WHERE (SELECT kind FROM requested) IN ('all','groups')
+    UNION ALL
+    SELECT 'jobs', j.seq, j.created_at
+    FROM jobs j WHERE (SELECT kind FROM requested) IN ('all','jobs') AND NOT EXISTS (
+      SELECT 1 FROM discussions d WHERE d.id=j.room_id AND d.project_id=j.project_id
+    )
+    ORDER BY created_at DESC, kind, seq DESC LIMIT ? OFFSET ?
+  )
+  SELECT r.*, p.name project, d.subject, d.outcome, d.status group_status, d.room_status,
+    j.prompt, j.result, j.error, j.status job_status, j.options
+  FROM recent r
+  LEFT JOIN discussions d ON r.kind='groups' AND d.seq=r.seq
+  LEFT JOIN jobs j ON r.kind='jobs' AND j.seq=r.seq
+  LEFT JOIN projects p ON p.id=coalesce(d.project_id,j.project_id)
+  ORDER BY r.created_at DESC, r.kind, r.seq DESC`).all(kind, ACTIVITY_PAGE_SIZE + 1, (number - 1) * ACTIVITY_PAGE_SIZE) as Row[];
+  const entries = rows.slice(0, ACTIVITY_PAGE_SIZE).map(row => {
+    const group = row.kind === 'groups', letter = group ? 'g' : 'j';
+    const status = group ? (row.group_status === 'closed' ? 'closed' : row.room_status ?? row.group_status) : row.job_status;
+    const handle = letter + row.seq;
+    const title = shortText(group ? row.subject : row.prompt, 140) || handle;
+    const excerpt = shortText(group ? row.outcome : row.error || row.result, 200);
+    const continuation = !group && !excerpt && parse(row.options, {}).output_artifact ? 'Saved answer available.' : '';
+    return `<li><div class="meta"><span>${group ? 'Group' : 'Job'} ${esc(handle)}${row.project ? ' · ' + esc(row.project) : ''}</span>${statusBadge(status)}<time datetime="${esc(row.created_at)}">${esc(when(row.created_at))}</time></div>
+<h2><a href="/${letter}/${row.seq}">${esc(title)}</a></h2>${excerpt || continuation ? `<p>${esc(excerpt || continuation)}</p>` : ''}</li>`;
+  }).join('');
+  const filters = (Object.keys(activityKinds) as ActivityKind[]).map(key =>
+    `<a href="${activityHref(key)}"${kind === key ? ' aria-current="page"' : ''}>${activityKinds[key]}</a>`).join('');
+  const prev = number > 1 ? `<a rel="prev" href="${esc(activityHref(kind, number - 1))}">Newer entries</a>` : '';
+  const next = rows.length > ACTIVITY_PAGE_SIZE ? `<a rel="next" href="${esc(activityHref(kind, number + 1))}">Older entries</a>` : '';
+  const empty = kind === 'groups' ? 'No groups on this page.' : kind === 'jobs' ? 'No standalone jobs on this page.' : 'No activity on this page.';
+  const options = { mode: 'live' } as const;
+  return page('Agent Commons activity', `<div class="reader">${navBar('rooms', options)}<h1>Activity</h1>
+<nav class="reader-links" aria-label="Activity filters">${filters}</nav>
+${entries ? `<ul class="activity-list" role="list">${entries}</ul>` : `<p>${empty}</p>`}
+${prev || next ? `<nav class="reader-links" aria-label="Activity pages">${prev}${next}</nav>` : ''}</div>`, footer(options));
 }
 
 const footer = (options: RenderOptions) => options.mode === 'snapshot'
   ? `Snapshot generated ${when(options.generatedAt ?? new Date().toISOString())} from the Agent Commons database (read-only). It does not update.`
   : 'Read-only view of the Agent Commons database. Reload the page for the latest state.';
 
+const issuePageSize = 30;
+const issueDate = (at: string) => `<time datetime="${esc(at)}">${esc(when(at))}</time>`;
+const issueScope = (row: Row) => row.project_name ?? (row.scope === 'installation' ? 'Installation' : 'Project');
+const issueStatus = (row: Row) => row.status === 'acknowledged' ? 'Acknowledged' : row.status === 'resolved' ? 'Resolved' : 'Open';
+const issuePages = (route: string, number: number, hasNext: boolean) => number > 1 || hasNext
+  ? `<nav class="reader-links" aria-label="Issue pages">${number > 1 ? `<a rel="prev" href="${route}?page=${number - 1}">Previous page</a>` : ''}${hasNext ? `<a rel="next" href="${route}?page=${number + 1}">Next page</a>` : ''}</nav>`
+  : '';
+
+function renderIssues(db: DatabaseSync, number: number): string {
+  const options = { mode: 'live' } as const;
+  const rows = db.prepare(`SELECT i.*, p.name project_name FROM issues i LEFT JOIN projects p ON p.id=i.scope
+    ORDER BY i.status='resolved', i.last_seen DESC, i.id DESC LIMIT ? OFFSET ?`)
+    .all(issuePageSize + 1, (number - 1) * issuePageSize) as Row[];
+  const items = rows.slice(0, issuePageSize).map(row => `<li>
+<div class="meta"><span>${esc(issueStatus(row))}</span><span>${esc(issueScope(row))}</span>${issueDate(row.last_seen)}</div>
+<h2><a href="/issues/${row.id}">${esc(row.summary)}</a></h2>
+<p>i${row.id} · ${row.occurrence_count} ${row.occurrence_count === 1 ? 'occurrence' : 'occurrences'}${row.condition_active ? ' · Condition active' : ''}</p></li>`).join('');
+  return page('Issues', `<div class="reader">${navBar('issues', options)}<h1>Issues</h1>
+${items ? `<ul class="activity-list" role="list">${items}</ul>` : '<p>No issues on this page.</p>'}
+${issuePages('/issues', number, rows.length > issuePageSize)}</div>`, footer(options));
+}
+
+function renderIssue(db: DatabaseSync, id: number, number: number): string | null {
+  const row = db.prepare(`SELECT i.*, p.name project_name, t.seq repair_task_seq, sid.num repair_project_num
+    FROM issues i LEFT JOIN projects p ON p.id=i.scope LEFT JOIN tasks t ON t.id=i.repair_task_id
+    LEFT JOIN short_ids sid ON sid.kind='p' AND sid.id=t.project_id WHERE i.id=?`).get(id) as Row | undefined;
+  if (!row) return null;
+  const options = { mode: 'live' } as const;
+  const entries = db.prepare(`SELECT o.at,o.summary,j.seq job_seq,j.status job_status,t.seq task_seq,sid.num task_project_num,o.id
+    FROM issue_occurrences o LEFT JOIN jobs j ON j.id=o.job_id LEFT JOIN tasks t ON t.id=o.task_id
+    LEFT JOIN short_ids sid ON sid.kind='p' AND sid.id=t.project_id WHERE o.issue_id=?
+    ORDER BY o.at DESC,o.id DESC LIMIT ? OFFSET ?`).all(id, issuePageSize + 1, (number - 1) * issuePageSize) as Row[];
+  const items = entries.slice(0, issuePageSize).map(entry => `<li>${issueDate(entry.at)}
+<p>${esc(entry.summary)}${entry.job_seq ? ` <a href="/j/${entry.job_seq}/triage">Job j${entry.job_seq} triage</a> (${esc(entry.job_status)})` : ''}
+${entry.task_project_num ? ` <a href="/p/${entry.task_project_num}/tasks">Task t${entry.task_seq}</a>` : ''}</p></li>`).join('');
+  const history = db.prepare(`SELECT e.*, a.name actor_name FROM issue_events e LEFT JOIN actors a ON a.id=e.actor_id
+    WHERE e.issue_id=? ORDER BY e.id DESC LIMIT 20`).all(id) as Row[];
+  const events = history.map(event => `<li>${issueDate(event.at)} · ${esc(event.action)}${event.actor_name ? ' · ' + esc(event.actor_name) : ''}
+${event.reason ? `<p>${esc(event.reason)}${event.evidence ? ' · ' + esc(event.evidence) : ''}</p>` : ''}</li>`).join('');
+  return page(`Issue i${id}`, `<div class="reader">${navBar('issues', options)}
+<p><a href="/issues">All issues</a></p><h1>${esc(row.summary)}</h1>
+<p>i${id} · Version ${row.version} · ${esc(issueStatus(row))}${row.condition_active ? ' · Condition active' : ''}</p>
+<dl><dt>Scope</dt><dd>${esc(issueScope(row))}</dd><dt>Diagnostic code</dt><dd><code>${esc(row.code)}</code></dd>
+<dt>First seen</dt><dd>${issueDate(row.first_seen)}</dd><dt>Last seen</dt><dd>${issueDate(row.last_seen)}</dd>
+${row.repair_task_seq ? `<dt>Repair task</dt><dd><a href="/p/${row.repair_project_num}/tasks">Task t${row.repair_task_seq}</a></dd>` : ''}</dl>
+<h2>Occurrences (${row.occurrence_count})</h2><ul class="activity-list" role="list">${items}</ul>
+${issuePages(`/issues/${id}`, number, entries.length > issuePageSize)}
+${events ? `<h2>Recent issue history</h2><ul class="activity-list" role="list">${events}</ul>` : ''}</div>`, footer(options));
+}
+
 function artifactLink(handle: string, options: RenderOptions): string {
   return options.mode === 'live' ? `<a href="/a/${esc(handle.slice(1))}">${esc(handle)}</a>` : `<a href="#${esc(handle)}">${esc(handle)}</a>`;
 }
 
+function renderWorkloadUsage(report: WorkloadUsageReport, jobLink: (handle: string) => string): string {
+  const number = (value: number | null) => value === null ? 'Unavailable' : value.toLocaleString('en-US');
+  const coverageCells = (subtotals: WorkloadUsageReport['totals']['tokens'], attempts: number) => subtotals.map(({ total, recorded }) =>
+    `<td>${number(total)}${recorded < attempts ? ` <span class="small">(${recorded}/${attempts})</span>` : ''}</td>`).join('');
+  const table = (name: string, headers: readonly string[], rows: string) =>
+    `<div role="region" aria-label="${esc(name)}" tabindex="0" style="overflow-x:auto"><table>
+<caption>${esc(name)}</caption><thead><tr>${headers.map(label => `<th scope="col">${esc(label)}</th>`).join('')}</tr></thead>
+<tbody>${rows}</tbody></table></div>`;
+  const usageHeaders = WORKLOAD_TOKEN_COLUMNS.map(([, label]) => label);
+  const stages = [{ stage: 'Whole workload', ...report.totals }, ...report.stages];
+  const usageRows = stages.map(stage => `<tr><th scope="row">${esc(stage.stage)}</th><td>${stage.attempts}</td>
+${coverageCells(stage.tokens, stage.attempts)}<td>${stage.paid ? stage.cost ?? 'Unavailable' : 'No paid attempts'}${stage.unresolved
+    ? ` <span class="small">(${stage.unresolved}/${stage.paid} unresolved)</span>` : ''}</td></tr>`).join('');
+  const promptRows = stages.map(stage => `<tr><th scope="row">${esc(stage.stage)}</th>
+${coverageCells(WORKLOAD_PROMPT_COLUMNS.map(([key]) => stage.prompt[key]), stage.attempts)}</tr>`).join('');
+  const attemptRows = report.attempts.map(attempt => `<tr><th scope="row">${jobLink(attempt.handle)}</th>
+<td>${esc(attempt.stage)}${attempt.seat ? ` / ${esc(redactSecrets(attempt.seat))}` : ''}<br>${esc(routeName(attempt.route))} / ${esc(statusLabel(attempt.status))}</td>
+${WORKLOAD_TOKEN_COLUMNS.map(([key]) => `<td>${number(attempt.tokens[key])}</td>`).join('')}
+<td>${number(attempt.promptBytes.total)}</td><td>${attempt.paid ? attempt.cost ?? 'Unavailable' : 'Subscription'}${attempt.unresolved && attempt.cost
+    ? ' <span class="small">(partial)</span>' : ''}${attempt.chargedWithoutReview ? '<br><span class="small">No usable review</span>' : ''}</td></tr>`).join('');
+  const repeatedEvidence = number(report.totals.prompt.evidence.recorded ? report.repeatedEvidence : null);
+  const repeatedDiscussion = number(report.totals.prompt.discussion.recorded ? report.repeatedDiscussion : null);
+  return `<details><summary>Usage and cost</summary>${report.attempts.length ? `
+<p class="small">Token counts come from worker receipts. Parentheses show how many attempts recorded each metric when coverage is incomplete.</p>
+${table('Tokens and API cost by stage', ['Stage', 'Attempts', ...usageHeaders, 'Recorded API cost'], usageRows)}
+<p class="small">Repeated payload bytes beyond the first copy among measured attempts. Frozen evidence ${repeatedEvidence}. Peer discussion ${repeatedDiscussion}.</p>
+${table('Prompt bytes by stage', ['Stage', ...WORKLOAD_PROMPT_COLUMNS.map(([, label]) => label)], promptRows)}
+<p class="small">Prompt bytes measure the text AC assembled before worker dispatch.</p>
+${table('Job attempts', ['Job', 'Stage and worker', ...usageHeaders, 'Prompt bytes', 'Recorded API cost'], attemptRows)}`
+    : '<p>No job attempts recorded.</p>'}</details>`;
+}
+
 function jobCard(job: JobView, options: RenderOptions): string {
-  const facts = [routeName(job.route), job.model, job.effort && `${job.effort} effort`, job.turns != null && `${job.turns} turn${job.turns === 1 ? '' : 's'}`,
+  const model = job.acpModelSource === 'execution record' ? `${job.model} (Antigravity execution record)`
+    : job.model && job.acpModelSource ? `${job.model} (${job.acpModelSource}; served model unverified)` : job.model;
+  const facts = [routeName(job.route), model, job.reasoningMode && `${job.reasoningMode} reasoning mode${job.reasoningModeSource ? ` (${job.reasoningModeSource})` : ''}`,
+    job.reportedReasoningMode && `${job.reportedReasoningMode} reported by provider`, job.effort && `${job.effort} effort${job.acpModelSource && job.acpModelSource !== 'execution record' ? ` ${job.acpModelSource}` : job.usage && !job.usage.effortReported ? ' requested' : ''}`, job.turns != null && `${job.turns} turn${job.turns === 1 ? '' : 's'}`,
     duration(job.started_at, job.finished_at), job.cost_usd != null && `$${Number(job.cost_usd).toFixed(4)}`,
-    (job.tokens_in || job.tokens_out) && `${job.tokens_in ?? 0} in / ${job.tokens_out ?? 0} out tokens`].filter(Boolean);
+    (job.tokens_in != null || job.tokens_out != null) && `${job.tokens_in ?? 'unavailable'} in / ${job.tokens_out ?? 'unavailable'} out tokens`].filter(Boolean);
   const outcomes = job.outcomes.filter(o => o.kind !== 'consult_verdict');
   const ctx = job.ctx.map(c => { const a = /^art:(a\d+)$/.exec(c); return a ? artifactLink(a[1], options) : esc(c.replace(/^file:/, '')); });
-  return `<div class="card" id="${esc(job.handle)}">
+  return `<div>
 <div class="top"><h3>${esc(job.seat ?? job.handle)} <span class="small">${esc(job.handle)}</span></h3><span>${badge(job.status)} ${job.verdict ? badge(job.verdict, `verdict ${job.verdict}`) : ''}${job.confidence != null ? ` <span class="small">p=${job.confidence}</span>` : ''}</span></div>
-<div class="meta">${facts.map(f => `<span>${esc(f)}</span>`).join('')}</div>
+<div class="meta">${facts.map(f => `<span>${esc(f)}</span>`).join('')}${options.mode === 'live' ? `<a href="/j/${esc(job.handle.slice(1))}">Job details</a>` : ''}</div>
+${job.usage ? `<div class="small">Usage · sent chars ${esc(job.usage.sent ?? 'unavailable')} · runtime ms ${esc(job.usage.runtime ?? 'unavailable')} · turns ${esc(job.turns ?? 'unavailable')} · cached input ${esc(job.usage.cached ?? 'unavailable')} · uncached input ${esc(job.usage.uncached ?? 'unavailable')} · reasoning ${esc(job.usage.reasoning ?? 'unavailable')} · usage samples ${esc(job.usage.samples ?? 'unavailable')}</div>` : ''}
 ${job.summary ? `<div class="sum">${esc(job.summary)}</div>` : ''}${job.error ? `<div class="sum"><span class="badge bad">error</span> ${esc(job.error)}</div>` : ''}
 ${outcomes.map(o => `<div class="small">${badge(o.kind)} ${esc(o.detail ?? '')} <span>(${esc(o.actor)})</span></div>`).join('')}
-${fold('Full reply', pre(job.result ?? '(no result)'))}
-${fold(`Prompt sent (${kb(Buffer.byteLength(job.prompt))})`, pre(job.prompt))}
+${job.message && options.mode === 'live' ? '' : fold('Raw job reply', pre(redactSecrets(job.result ?? '(no result)')))}
+${fold(`Prompt sent (${kb(Buffer.byteLength(job.prompt))})`, pre(redactSecrets(job.prompt)))}
 ${ctx.length || job.ctx_artifact ? `<div class="small" style="margin-top:.35rem">Context: ${ctx.join(', ')}${job.ctx_artifact ? `; packed context ${artifactLink(job.ctx_artifact, options)}${job.ctx_chars ? ` (${job.ctx_chars.toLocaleString('en-US')} chars)` : ''}` : ''}</div>` : ''}
 <div class="small">Started ${esc(when(job.started_at ?? job.created_at))} by ${esc(job.created_by)}${job.message ? `; posted as <a href="#${esc(job.message)}">${esc(job.message)}</a>` : ''}</div>
 </div>`;
 }
 
 export function renderRoom(room: RoomView, options: RenderOptions): string {
-  const seatNames = room.seats.length ? room.seats.map(s => String(s.seat)) : [...new Set(room.jobs.map(j => j.seat ?? j.handle))];
-  const rounds = [...new Set(room.jobs.map(j => j.round ?? 0))].sort((a, b) => a - b);
-  const columns = `grid-template-columns:repeat(${Math.max(1, Math.min(seatNames.length, 4))},minmax(0,1fr))`;
-  const grid = rounds.map(r => {
-    const cells = seatNames.map(seat => {
-      const jobs = room.jobs.filter(j => (j.round ?? 0) === r && (j.seat ?? j.handle) === seat);
-      return jobs.length ? jobs.map(j => jobCard(j, options)).join('') : `<div class="card small">${esc(seat)}: no job this round</div>`;
-    });
-    const extra = room.jobs.filter(j => (j.round ?? 0) === r && !seatNames.includes(j.seat ?? j.handle)).map(j => jobCard(j, options));
-    return `<div class="round-label">Round ${r}</div><div class="grid" style="${columns}">${[...cells, ...extra].join('')}</div>`;
+  const rounds = [...new Set(room.jobs.flatMap(j => j.round == null ? [] : [j.round]))].sort((a, b) => a - b);
+  const jobByPost = new Map(room.jobs.filter(j => j.message).map(j => [j.message!, j]));
+  const messageIds = new Set(room.messages.map(m => m.handle));
+  const jobLink = (handle: string) => `<a href="${options.mode === 'live' ? '/j/' + esc(handle.slice(1)) : '#' + esc(handle)}">${esc(handle)}</a>`;
+  const hasRoundHeading = new Set<number>();
+  const roundHeading = (round: number) => {
+    hasRoundHeading.add(round);
+    const roundJobs = room.jobs.filter(j => j.round === round);
+    const missing = room.mode === 'parallel' ? room.seats.filter(s => !roundJobs.some(j => j.seat === s.seat)) : [];
+    const noPost = roundJobs.filter(j => !j.message).map(j =>
+      `<li>${esc(j.seat ?? routeName(j.route))} · ${esc(statusLabel(j.status))} · ${jobLink(j.handle)}</li>`).join('');
+    const noJob = missing.map(s => `<li>${esc(s.seat)} · No job recorded for this round</li>`).join('');
+    const workload = room.workloads?.find(w => w.number === round);
+    return `<h3 id="round-${round}">${workload ? esc(workload.name) : 'Round ' + round}</h3>${noPost || noJob ? `<ul class="small">${noPost}${noJob}</ul>` : ''}`;
+  };
+  const messages = room.messages.map(message => {
+    const job = jobByPost.get(message.handle), round = job?.round;
+    const heading = round != null && !hasRoundHeading.has(round)
+      ? rounds.filter(number => number <= round && !hasRoundHeading.has(number)).map(roundHeading).join('') : '';
+    const evidence = message.evidence.filter(handle => handle !== job?.handle).map(handle =>
+      /^j\d+$/.test(handle) && (options.mode === 'live' || room.jobs.some(j => j.handle === handle)) ? jobLink(handle) : esc(handle));
+    const reply = message.reply_to && messageIds.has(message.reply_to)
+      ? `<a href="#${esc(message.reply_to)}">Reply to ${esc(message.reply_to)}</a>` : '';
+    const prefix = job ? `r${job.round} ${job.seat} ` : '';
+    const body = prefix && message.body.startsWith(prefix) ? message.body.slice(prefix.length) : message.body;
+    const prose = body.startsWith('verdict=') && body.includes('\n') ? body.slice(body.indexOf('\n') + 1) : body;
+    return `${heading}<article class="transcript-post" id="${esc(message.handle)}">
+<strong>${esc(message.sender.replace(/^seat:/, ''))}</strong>
+<div class="meta"><a href="#${esc(message.handle)}">${esc(message.handle)}</a>
+<time datetime="${esc(message.created_at)}">${esc(when(message.created_at))}</time>
+${job ? `<span>${jobLink(job.handle)}</span>` : ''}${reply}${evidence.length ? `<span>Evidence: ${evidence.join(', ')}</span>` : ''}</div>
+${readingText(prose)}</article>`;
   }).join('');
-
-  const seats = room.seats.map(s => `<span class="chip">${esc(s.seat)}: ${esc(routeName(s.route))}${s.eff ? `, ${esc(s.eff)}` : ''}${s.role && s.role !== s.seat ? ` (${esc(s.role)})` : ''}</span>`).join('');
-  const messages = room.messages.map(m => `<div class="msg" id="${esc(m.handle)}"><div><span class="who">${esc(m.sender.replace(/^seat:/, 'seat '))}</span>
-<span class="small"> ${esc(m.handle)}, ${esc(m.type)}, ${esc(when(m.created_at))}${m.confidence != null ? `, p=${m.confidence}` : ''}${m.evidence.length ? `, from ${m.evidence.map(e => /^j\d+$/.test(e) ? `<a href="#${esc(e)}">${esc(e)}</a>` : esc(e)).join(', ')}` : ''}${m.reply_to ? `, replying to <a href="#${esc(m.reply_to)}">${esc(m.reply_to)}</a>` : ''}</span></div>
-${fold(esc(m.body.split('\n')[0].slice(0, 220)), pre(m.body))}</div>`).join('');
+  const roundsWithoutPosts = rounds.filter(r => !hasRoundHeading.has(r)).map(roundHeading).join('');
+  const jumps = [...rounds.map(r => `<a href="#round-${r}">${esc(room.workloads?.find(w => w.number === r)?.name ?? 'Round ' + r)}</a>`),
+    ...(room.artifacts.length ? ['<a href="#artifacts">Artifacts</a>'] : [])].join('');
 
   const artifactRows = room.artifacts.map(a => `<tr><td>${artifactLink(a.handle, options)}</td><td>${esc(a.name)}</td><td>${esc(a.kind)}</td><td>${kb(a.bytes)}</td><td>${a.used_by.map(j => `<a href="#${esc(j)}">${esc(j)}</a>`).join(', ')}</td></tr>`).join('');
   const embedded = options.mode === 'snapshot' && options.artifact ? room.artifacts.map(a => {
+    if (a.kind === 'diff') return `<div id="${esc(a.handle)}"><p>Saved patch available from the local viewer.</p></div>`;
     const view = options.artifact!(a.handle);
     const text = view?.content == null ? '(content not available)' : view.content.length > MAX_EMBED ? view.content.slice(0, MAX_EMBED) + '\n\n[cut at 300 KB]' : view.content;
     return `<div id="${esc(a.handle)}">${fold(`${esc(a.handle)} ${esc(a.name)} (${kb(a.bytes)})`, pre(text))}</div>`;
@@ -350,24 +571,34 @@ ${fold(esc(m.body.split('\n')[0].slice(0, 220)), pre(m.body))}</div>`).join('');
     ...room.messages.map(m => ({ at: m.created_at, text: `${m.handle} posted by ${m.sender}` })),
   ].sort((a, b) => a.at.localeCompare(b.at));
 
-  const totalCost = room.jobs.reduce((sum, j) => sum + (Number(j.cost_usd) || 0), 0);
-  const body = `<div class="crumb">${options.mode === 'live' ? '<a href="/">Rooms</a> / ' : 'Agent Commons / '}${esc(room.project.name)}${room.project.handle ? ` (${esc(room.project.handle)})` : ''}</div>
-<h1>${esc(room.handle)}: ${esc(room.subject)}</h1>
-<div class="meta"><span>${badge(room.status)} ${badge(room.room_status)}</span>${room.mode ? `<span>${esc(room.mode)} room</span>` : '<span>discussion</span>'}${room.max_rounds ? `<span>round ${room.round} of ${room.max_rounds}</span>` : ''}
-<span>owner ${esc(room.owner)}</span>${room.task ? `<span>task ${esc(room.task)}</span>` : ''}<span>opened ${esc(when(room.created_at))}</span>${room.closed_at ? `<span>closed ${esc(when(room.closed_at))}</span>` : ''}
-<span>${room.jobs.length} jobs${totalCost ? `, $${totalCost.toFixed(4)}` : ''}</span></div>
-${seats ? `<div style="margin:.5rem 0">${seats}</div>` : ''}
-<div class="panel"><h3>Question</h3><div class="outcome">${esc(room.question)}</div></div>
-${room.outcome ? `<div class="panel"><h3>Outcome</h3><div class="outcome">${esc(room.outcome)}</div></div>` : ''}
-${room.jobs.length ? `<h2>Seats by round</h2>${grid}` : ''}
-<h2>Conversation (${room.messages.length})</h2>${messages || '<p class="small">No posts.</p>'}
-${room.artifacts.length ? `<h2>Artifacts (${room.artifacts.length})</h2><div class="panel" style="overflow-x:auto"><table><thead><tr><th>Artifact</th><th>Name</th><th>Kind</th><th>Size</th><th>Used by</th></tr></thead><tbody>${artifactRows}</tbody></table></div>${embedded}` : ''}
-<h2>Timeline</h2><div class="panel"><table><tbody>${timeline.map(t => `<tr><td class="small" style="white-space:nowrap">${esc(when(t.at))}</td><td>${esc(t.text)}</td></tr>`).join('')}</tbody></table></div>`;
-  return page(`${room.handle} ${room.subject}`, body, footer(options));
+  const body = `<div class="reader">
+${options.mode === 'live' ? '<a href="/">Back to Activity</a>' : ''}
+<h1>${esc(redactSecrets(room.subject))}</h1>
+<div class="meta"><span>Group ${esc(room.handle)} · ${esc(room.project.name)}</span>${statusBadge(room.status === 'closed' ? 'closed' : room.room_status ?? room.status)}</div>
+<h2 id="question">Question</h2>${readingText(room.question)}
+${room.outcome ? `<h2 id="outcome">Outcome</h2>${readingText(room.outcome)}` : ''}
+${room.workloads?.length ? `<h2>Workloads</h2>${room.workloads.map(w => `<section>
+<h3>${esc(w.name)}</h3>${w.outcome ? readingText(w.outcome) : w.awaitingClarification ? '<p>Waiting for owner clarification</p>' : `<p>In progress · ${esc(statusLabel(w.phase))}</p>`}
+${w.quorum && !w.outcome ? `<p>Quorum ${esc(w.quorum)} of ${esc(room.seats.length)} · discussion effort ${esc(w.discussionEffort)}</p>` : ''}
+${w.recommendation ? `<h4>Higher-tier recommendation · ${jobLink(w.recommendation.job)}</h4>${readingText(w.recommendation.text)}` : ''}
+<details><summary>Brief and evidence</summary>${readingText(w.brief)}
+${w.revision ? `<p>Source revision <code>${esc(w.revision)}</code></p>` : ''}
+${w.evidence ? `<p>${artifactLink(w.evidence, options)}</p>` : ''}</details>
+${w.usage ? renderWorkloadUsage(w.usage, jobLink) : ''}
+${w.notes.length ? `<details><summary>Routing and attempts</summary><ul>${w.notes.map(note => `<li>${esc(redactSecrets(note))}</li>`).join('')}</ul></details>` : ''}
+</section>`).join('')}` : ''}
+<h2 id="discussion">Discussion</h2>
+${jumps ? `<nav class="reader-links" aria-label="Discussion sections">${jumps}</nav>` : ''}
+${messages || '<p>No posts yet.</p>'}${roundsWithoutPosts}
+${room.artifacts.length ? `<h2 id="artifacts">Artifacts</h2><div style="overflow-x:auto"><table><thead><tr><th>Artifact</th><th>Name</th><th>Kind</th><th>Size</th><th>Used by</th></tr></thead><tbody>${artifactRows}</tbody></table></div>${embedded}` : ''}
+${room.jobs.length ? `<h2>Group jobs</h2>${room.jobs.map(job =>
+    `<details id="${esc(job.handle)}"><summary>${esc(job.seat ?? 'Job')} · ${esc(job.handle)} · ${esc(routeName(job.route))}${job.model ? ' / ' + esc(job.model) : ''} · ${esc(statusLabel(job.status))}</summary>${jobCard(job, options)}</details>`).join('')}` : ''}
+${timeline.length ? fold('Timeline', `<ul>${timeline.map(t => `<li>${esc(when(t.at))} · ${esc(t.text)}</li>`).join('')}</ul>`) : ''}</div>`;
+  return page(`${room.handle} ${redactSecrets(room.subject)}`, body, footer(options));
 }
 
 export function renderArtifact(view: ArtifactView): string {
-  const body = `<div class="crumb"><a href="/">Rooms</a> / artifact</div><h1>${esc(view.handle)}: ${esc(view.name)}</h1>
+  const body = `<div class="crumb"><a href="/">Back to Activity</a></div><h1>${esc(view.handle)}: ${esc(view.name)}</h1>
 <div class="meta"><span>${esc(view.kind)}</span><span>${kb(view.bytes)}</span><span>by ${esc(view.actor)}</span><span>${esc(when(view.created_at))}</span></div>
 ${pre(view.content ?? '(content not available)')}`;
   return page(`${view.handle} ${view.name}`, body, 'Read-only view of the Agent Commons database.');
@@ -387,6 +618,7 @@ export interface StatusRouteView {
   id: string;
   probeState: string;
   cliVersion: string | null;
+  transport?: string;
   running: number;
   queued: number;
   cooldownUntil: string | null;
@@ -429,6 +661,12 @@ function tableColumns(db: DatabaseSync, table: string): Set<string> {
   return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map(c => String(c.name)));
 }
 
+function usageIsStale(row: Row, at: number): boolean {
+  const observed = Date.parse(row.observed_at);
+  return !Number.isFinite(observed) || at - observed > 6 * 60 * 60 * 1000
+    || (row.resets_at !== null && Date.parse(row.resets_at) <= at);
+}
+
 export function loadStatus(db: DatabaseSync, home: string, at = Date.now()): StatusView {
   const cols = tableColumns(db, 'platform_state');
   const hasScopeMeta = cols.has('usage_last_error') && cols.has('usage_meta');
@@ -441,8 +679,7 @@ export function loadStatus(db: DatabaseSync, home: string, at = Date.now()): Sta
     : [];
   const windowsByRoute = new Map<string, UsageWindow[]>();
   for (const row of windowRows) {
-    const stale = at - Date.parse(row.observed_at) > 6 * 60 * 60 * 1000
-      || (row.resets_at !== null && Date.parse(row.resets_at) <= at);
+    const stale = usageIsStale(row, at);
     const markedClosed = String(row.source ?? '').endsWith(':closed');
     const w: UsageWindow = {
       route: row.route,
@@ -471,6 +708,7 @@ export function loadStatus(db: DatabaseSync, home: string, at = Date.now()): Sta
       id,
       probeState: String(s.probe_state ?? 'unknown'),
       cliVersion: s.cli_version ? String(s.cli_version) : null,
+      transport: id === 'antigravity' && s.probe_state === 'verified' ? (s.bin_source === 'acp' ? 'Native ACP' : 'Guarded helper') : undefined,
       running: counts.running,
       queued: counts.queued,
       cooldownUntil: activeCooldown,
@@ -503,21 +741,26 @@ export function loadStatus(db: DatabaseSync, home: string, at = Date.now()): Sta
     cycles.push(...map.values());
   }
 
-  const mapJob = (j: Row): StatusJobView => ({
-    handle: 'j' + j.seq,
-    route: String(j.route),
-    mode: String(j.mode),
-    model: j.reported_model ?? j.resolved_model ?? j.model ?? null,
-    effort: j.resolved_eff ?? j.effort ?? null,
-    status: String(j.status),
-    verdict: j.consult_verdict ?? null,
-    costUsd: j.cost_usd ?? null,
-    createdAt: String(j.created_at),
-    startedAt: j.started_at ?? null,
-    finishedAt: j.finished_at ?? null,
-    roomHandle: j.room_seq != null ? 'g' + j.room_seq : null,
-    error: j.error ?? null,
-  });
+  const mapJob = (j: Row): StatusJobView => {
+    const options = parse(j.options, {});
+    return {
+      handle: 'j' + j.seq,
+      route: String(j.route),
+      mode: String(j.mode),
+      model: options.cli?.transport === 'acp' && options.model_evidence?.source !== ANTIGRAVITY_RECEIPT_SOURCE
+        ? (options.model_evidence?.configured_model ?? j.resolved_model ?? j.model ?? null)
+        : j.reported_model ?? j.resolved_model ?? j.model ?? null,
+      effort: j.resolved_eff ?? j.effort ?? null,
+      status: String(j.status),
+      verdict: sealedGroupResult(options) ? null : j.consult_verdict ?? null,
+      costUsd: j.cost_usd ?? null,
+      createdAt: String(j.created_at),
+      startedAt: j.started_at ?? null,
+      finishedAt: j.finished_at ?? null,
+      roomHandle: j.room_seq != null ? 'g' + j.room_seq : null,
+      error: j.error ?? null,
+    };
+  };
 
   const needsReview = (db.prepare(`SELECT j.*, d.seq room_seq FROM jobs j LEFT JOIN discussions d ON d.id=j.room_id
     WHERE j.status='needs_review' ORDER BY j.seq DESC LIMIT 20`).all() as Row[]).map(mapJob);
@@ -612,10 +855,10 @@ export function renderStatus(view: StatusView, options: RenderOptions): string {
       const resetIn = w.resets_at && Date.parse(w.resets_at) > at ? `resets in ${formatCompactDuration(Date.parse(w.resets_at) - at)}` : w.resets_at ? `reset ${when(w.resets_at)}` : 'no reset';
       return `<div class="quota-row">${paceRingSvg(w, at)}<div><div><strong>${esc(w.pool)} / ${esc(w.window)}</strong>${w.closed ? ` ${badge('failed', 'closed')}` : ''}</div>
 <div class="small">${esc(resetIn)}${pace ? ` · ${esc(pace)}` : ''}</div>
-<div class="small">Source: ${esc(w.source)} · ${esc(when(w.observed_at))}</div></div></div>`;
+<div class="small">Source: ${esc(w.source)} · ${esc(when(w.observed_at))}${w.stale ? ' · stale observation' : ''}</div></div></div>`;
     }).join('');
     return `<div class="card"><div class="top"><h3>${esc(routeName(r.id))}</h3><span>${badge(r.probeState)}</span></div>
-<div class="meta">${r.cliVersion ? `<span>${esc(r.cliVersion)}</span>` : ''}<span>running ${r.running}, queued ${r.queued}</span></div>
+<div class="meta">${r.transport ? `<span>${esc(r.transport)}</span>` : ''}${r.cliVersion ? `<span>${esc(r.cliVersion)}</span>` : ''}<span>running ${r.running}, queued ${r.queued}</span></div>
 ${r.cooldownUntil ? `<div class="small" style="margin:.35rem 0">${badge('needs_review', 'cooldown')} until ${esc(when(r.cooldownUntil))}</div>` : ''}
 ${resetsReport && resetsReport.remainingCount > 0 ? `<div class="small" style="margin:.35rem 0">${badge(resetsReport.expiring.length ? 'needs_review' : 'ok', `${resetsReport.remainingCount} banked reset(s)`)}${resetsReport.nextExpiry ? ` next expires ${esc(when(resetsReport.nextExpiry))}` : ''}</div>` : ''}
 ${r.usageError ? `<div class="small" style="margin:.35rem 0">${badge('failed', 'usage error')} ${esc(r.usageError.kind)}${r.usageError.method ? ` (${esc(r.usageError.method)})` : ''} at ${esc(when(r.usageError.at))}</div>` : ''}
@@ -628,7 +871,8 @@ ${winRows || '<p class="small">No usage windows recorded.</p>'}</div>`;
 
   const jobRows = view.recentJobs.map(j => {
     const room = j.roomHandle ? (options.mode === 'live' ? `<a href="/g/${esc(j.roomHandle.slice(1))}">${esc(j.roomHandle)}</a>` : esc(j.roomHandle)) : '<span class="small">-</span>';
-    return `<tr><td>${esc(j.handle)}</td><td>${esc(routeName(j.route))}</td><td>${esc(j.model ?? '-')}${j.effort ? ` <span class="small">${esc(j.effort)}</span>` : ''}</td>
+    const job = options.mode === 'live' ? `<a href="/j/${esc(j.handle.slice(1))}">${esc(j.handle)}</a>` : esc(j.handle);
+    return `<tr><td>${job}</td><td>${esc(routeName(j.route))}</td><td>${esc(j.model ?? '-')}${j.effort ? ` <span class="small">${esc(j.effort)}</span>` : ''}</td>
 <td>${badge(j.status)}${j.verdict ? ` ${badge(j.verdict)}` : ''}</td><td>${esc(duration(j.startedAt, j.finishedAt) || '-')}</td>
 <td>${j.costUsd != null ? `$${Number(j.costUsd).toFixed(4)}` : '-'}</td><td>${room}</td><td class="small">${esc(when(j.createdAt))}</td></tr>`;
   }).join('\n');
@@ -656,6 +900,270 @@ export function statusReport(home: string, generatedAt = new Date().toISOString(
 
 export interface Viewer { url: string; token: string; close(): Promise<void> }
 
+function loadSavedJobRecords(db: DatabaseSync, seq: number) {
+  if (!Number.isSafeInteger(seq)) return null;
+  const job = db.prepare(`SELECT id,project_id,task_id,room_id,room_round,route,mode,status,prompt,result,base_revision,error,created_at,started_at,
+    finished_at,cancel_requested,exit_code,helper_job_id,adapter_version,cost_usd,options FROM jobs WHERE seq=?`).get(seq) as Row | undefined;
+  if (!job) return null;
+  const options = parse(job.options, {});
+  if (sealedGroupResult(options)) {
+    job.result = null;
+    delete options.air;
+  }
+  const handle = `j${seq}`;
+  const artifact = db.prepare("SELECT id,bytes,sha256 FROM artifacts WHERE id=? AND project_id=? AND kind='diff'")
+    .get(options.diff_artifact ?? '', job.project_id) as Row | undefined;
+  const task = job.task_id ? db.prepare('SELECT seq,title,next_action FROM tasks WHERE id=? AND project_id=?').get(job.task_id, job.project_id) as Row | undefined : undefined;
+  const reviews = db.prepare("SELECT seq,status,consult_verdict,json_extract(options,'$.review_evidence.state') evidence FROM jobs WHERE project_id=? AND trigger='auto_review' AND json_extract(options,'$.review_source_seq')=? ORDER BY seq DESC LIMIT 10").all(job.project_id, seq) as Row[];
+  const attempts = Array.isArray(options.patch_attempts) ? options.patch_attempts.slice(0, 10) : [];
+  const contextIds = [options.ctx_artifact, options.need_ctx_artifact, ...(Array.isArray(options.patch_contexts) ? options.patch_contexts.slice(0, 10) : [])];
+  const contexts = contextIds.flatMap((id, i) => {
+    if (typeof id !== 'string') return [];
+    const row = db.prepare("SELECT id,name FROM artifacts WHERE id=? AND project_id=? AND kind IN ('job_context','group_evidence')").get(id, job.project_id) as Row | undefined;
+    return row ? [{ id: String(row.id), name: String(row.name),
+      phase: i === 0 ? 'Initial context' : i === 1 ? 'Context continuation' : `Patch turn evidence ${i - 1}` }] : [];
+  });
+  const coverageFor = (id: string) => id === options.ctx_artifact ? options.ctx_coverage :
+    id === options.need_ctx_artifact ? options.need_ctx_coverage : options.patch_ctx_coverage?.[id];
+  return { job, options, handle, artifact, task, reviews, attempts, contexts, coverageFor };
+}
+
+const evidenceWord = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/.test(value)
+  && redactSecrets(value) === value ? value : null;
+const evidenceDate = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
+  ? new Date(value).toISOString() : null;
+const errorCode = (value: unknown) => typeof value === 'string' ? evidenceWord(/^[A-Z][A-Z0-9_]{2,79}(?=[:; ]|$)/.exec(value)?.[0]) : null;
+const briefText = (value: unknown) => typeof value === 'string'
+  ? redactSecrets(value.replace(/\p{Cf}/gu, '').replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')).trim().slice(0, 240) : '';
+
+function jobBrief(db: DatabaseSync, detail: NonNullable<ReturnType<typeof loadSavedJobRecords>>): string[] {
+  const { job, options, handle, artifact, task, reviews, attempts, contexts, coverageFor } = detail;
+  const base = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(job.base_revision ?? '') ? job.base_revision : 'Unrecorded';
+  const project = shortId(db, 'p', job.project_id);
+  const diffHandle = artifact && shortId(db, 'a', artifact.id);
+  const checks = attempts.flatMap((attempt: Row) => {
+    if (!Number.isSafeInteger(attempt?.turn) || !attempt.check) return [];
+    return [`Turn ${attempt.turn} check: ${errorCode(attempt.check.error) ?? (attempt.check.exit_code === 0 ? 'passed' :
+      Number.isSafeInteger(attempt.check.exit_code) ? `exit ${attempt.check.exit_code}` : 'status unavailable')}`];
+  });
+  const next = options.startup_worker?.state === 'unverified'
+    ? job.status === 'needs_review' ? 'Verify worker cleanup before considering job settlement.'
+      : 'Verify worker cleanup separately. job-settle requires needs_review and cannot clear this job.'
+    : briefText(task?.next_action);
+  return [
+    `Agent Commons handoff ${handle}`,
+    `Project: ${project ?? 'Unrecorded'}`, `Task: ${task ? `t${task.seq}` : 'Unlinked'}`,
+    `State: ${evidenceWord(job.status) ?? 'unknown'}`, `Route: ${evidenceWord(job.route) ?? 'unknown'}`, `Base revision: ${base}`,
+    ...(errorCode(job.error) ? [`Outcome code: ${errorCode(job.error)}`] : []),
+    `Saved patch reference: ${diffHandle ?? 'Unavailable'}${diffHandle && options.diff_truncated === true ? ' (partial)' :
+      diffHandle && options.diff_truncated === undefined && artifact!.bytes >= SAVED_DIFF_LIMIT ? ' (possibly partial)' : ''}`,
+    ...(Number.isSafeInteger(options.diff_omitted_count) && options.diff_omitted_count > 0 ? [`Omitted or partial sections: ${options.diff_omitted_count}`] : []),
+    ...checks,
+    ...reviews.map(review => `Review j${review.seq}: ${evidenceWord(review.consult_verdict) ?? evidenceWord(review.status) ?? 'unknown'}${evidenceWord(review.evidence) ? ` (patch evidence ${review.evidence})` : ''}`),
+    ...contexts.flatMap(context => {
+      const ref = shortId(db, 'a', context.id);
+      if (!ref) return [];
+      const entries = coverageFor(context.id);
+      const counts = Array.isArray(entries) ? ['included', 'omitted', 'clipped'].map(state =>
+        `${entries.filter(item => item?.state === state).length} ${state}`).join(', ') : 'coverage unavailable';
+      return [`${context.phase}: ${ref} (${counts})`];
+    }),
+    ...(next ? [`Next action: ${next}`] : []),
+  ];
+}
+
+function jobTriage(db: DatabaseSync, detail: NonNullable<ReturnType<typeof loadSavedJobRecords>>, home: string): string[] {
+  const { job, options } = detail;
+  const route = db.prepare('SELECT * FROM platform_state WHERE adapter_id=?').get(job.route) as Row | undefined;
+  const latest = tableExists(db, 'usage_windows') ? db.prepare(`SELECT observed_at,resets_at,source FROM usage_windows
+    WHERE route=? ORDER BY observed_at DESC LIMIT 1`).get(job.route) as Row | undefined : undefined;
+  const revision = (() => {
+    try { const value = parse(fs.readFileSync(path.join(home, 'current', 'release.json'), 'utf8'), {}).commit;
+      return typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value) ? value : 'Unverified'; }
+    catch { return 'Unverified'; }
+  })();
+  const at = Date.now();
+  const observed = evidenceDate(latest?.observed_at);
+  const transport = job.route === 'antigravity' && route?.probe_state === 'verified'
+    ? (route.bin_source === 'acp' ? 'native ACP' : 'guarded helper') : null;
+  const usageError = evidenceWord(parse(route?.usage_last_error, {})?.kind);
+  const last = evidenceDate(job.finished_at) ? [job.status, evidenceDate(job.finished_at)] :
+    evidenceDate(job.started_at) ? ['started', evidenceDate(job.started_at)] : ['queued', evidenceDate(job.created_at)];
+  const wait = options.queue_wait;
+  const waitTotals = Object.entries(wait?.elapsed_ms ?? {}).flatMap(([reason, elapsed]) =>
+    evidenceWord(reason) && typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0
+      ? [`${reason.replaceAll('_', ' ')} ${Math.round(elapsed / 1000)}s`] : []);
+  const activeWait = job.status === 'queued' && evidenceWord(wait?.reason) && evidenceDate(wait?.since);
+  const execution = options.acp_execution;
+  const quota = options.ag_quota_probe;
+  const durationLine = (label: string, ms: unknown) =>
+    typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? [`${label}: ${(ms / 1000).toFixed(2)}s`] : [];
+  return [
+    ...jobBrief(db, detail), '', 'Recorded diagnostics',
+    `Installed revision: ${revision}`,
+    `Last recorded transition: ${evidenceWord(last[0]) ?? 'unknown'} at ${last[1] ?? 'an unknown time'}`,
+    ...(activeWait ? [`Current queue gate: ${wait.reason.replaceAll('_', ' ')} since ${activeWait}`] : []),
+    ...(waitTotals.length ? [`Observed queue time by gate: ${waitTotals.join(', ')}`] : []),
+    ...durationLine('Antigravity quota lookup', quota?.elapsed_ms),
+    ...(evidenceWord(quota?.outcome) ? [`Quota outcome: ${evidenceWord(quota.outcome)}`] : []),
+    ...durationLine('ACP startup to prompt dispatch', execution?.dispatch_ms),
+    ...durationLine('Time from dispatch to first thought', execution?.first_thought_ms),
+    ...durationLine('Time from dispatch to first text', execution?.first_text_ms),
+    ...durationLine('Time from dispatch to terminal reply', execution?.terminal_reply_ms),
+    `Route probe: ${evidenceWord(route?.probe_state) ?? 'unavailable'}${transport ? ` (${transport})` : ''}`,
+    `Last recorded CLI version: ${evidenceWord(route?.bin_version ?? route?.cli_version) ?? 'unrecorded'}`,
+    ...(/^[a-f0-9]{64}$/.test(route?.binary_sha256 ?? '') ? [`Recorded route fingerprint: ${route?.binary_sha256}`] : []),
+    ...(evidenceWord(job.adapter_version) ? [`Job adapter version: ${job.adapter_version}`] : []),
+    ...(route && evidenceDate(route.cooldown_until) && Date.parse(route.cooldown_until) > at ? [`Route cooldown until: ${evidenceDate(route.cooldown_until)}`] : []),
+    `Latest quota observation: ${latest && observed ? `${observed} (${usageIsStale(latest, at) ? 'stale' : 'recent'}, source ${evidenceWord(latest.source) ?? 'unrecorded'})` : 'unavailable'}`,
+    ...(usageError ? [`Quota read diagnostic: ${usageError}`] : []),
+    ...(evidenceWord(options.patch_state?.phase) ? [`Recorded patch phase: ${options.patch_state.phase}`] : []),
+    ...(job.cancel_requested ? ['Cancellation was requested.'] : []),
+    ...(Number.isSafeInteger(job.exit_code) ? [`Recorded exit code: ${job.exit_code}`] : []),
+    `Worker cleanup: ${evidenceWord(options.startup_worker?.state) ?? 'unrecorded'}`,
+    ...(options.startup_worker?.state === 'unverified' ? ['Cleanup is blocked. A recorded PID is historical evidence.'] : []),
+    ...(evidenceWord(options.patch_reconciled_turn?.status) ? [`Recorded helper turn status: ${options.patch_reconciled_turn.status}`] : []),
+    ...(job.helper_job_id ? ['A helper job reference was recorded. Current ledger status was not queried.'] : []),
+  ];
+}
+
+export function renderSavedJob(db: DatabaseSync, home: string, seq: number, file: number | null): string | null {
+  const detail = loadSavedJobRecords(db, seq);
+  if (!detail) return null;
+  const { job, options, handle, artifact, task, reviews, attempts, contexts, coverageFor } = detail;
+  let patch: string | null = null;
+  if (artifact && artifact.bytes >= 0 && artifact.bytes <= SAVED_DIFF_LIMIT && /^[0-9a-f]{64}$/.test(artifact.sha256)) {
+    const file = path.join(home, 'artifacts', artifact.sha256);
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const bytes = Buffer.alloc(artifact.bytes + 1);
+        let read = 0;
+        while (read < bytes.length) {
+          const count = fs.readSync(fd, bytes, read, bytes.length - read, null);
+          if (!count) break;
+          read += count;
+        }
+        const content = bytes.subarray(0, read);
+        if (read === artifact.bytes && createHash('sha256').update(content).digest('hex') === artifact.sha256)
+          patch = content.toString('utf8');
+      } finally { fs.closeSync(fd); }
+    } catch { /* Missing or unreadable evidence is shown in the review state below. */ }
+  }
+  const sections = patch === null ? [] : diffSections(patch);
+  if (file !== null && (!Number.isSafeInteger(file) || file < 0 || file >= sections.length)) return null;
+  const first = file === null ? 0 : Math.floor(file / 100) * 100;
+  const index = sections.slice(first, first + 100).map((section, offset) => {
+    const i = first + offset;
+    return `<li><a href="/j/${seq}?file=${i}#patch">${esc(diffSectionLabel(section))}</a></li>`;
+  }).join('');
+  const selected = file === null ? patch : sections[file];
+  const excerpt = selected === null ? null : Buffer.from(selected);
+  const evidence = !options.diff_artifact ? (options.git_diff_error ? 'Patch capture failed.'
+    : job.status === 'needs_review' ? 'Interrupted job without a saved patch.' : 'No saved patch was captured.')
+    : patch === null ? 'Saved patch artifact is unavailable.'
+    : options.diff_truncated === true ? `Partial saved patch.${typeof options.diff_bytes === 'number' ? ` Original size ${options.diff_bytes} bytes.` : ''}`
+    : options.diff_truncated === undefined && artifact!.bytes >= SAVED_DIFF_LIMIT ? 'Legacy saved patch may be incomplete.' : 'Saved patch.';
+  const outcomes = db.prepare('SELECT kind,detail,created_at FROM job_outcomes WHERE job_id=? ORDER BY id DESC LIMIT 30').all(job.id) as Row[];
+  const timeline = [
+    ['Queued', job.created_at], ['Started', job.started_at], ['Finished or moved to review', job.finished_at],
+    ...(job.cancel_requested ? [['Cancellation requested', (db.prepare("SELECT created_at FROM events WHERE project_id=? AND entity_id=? AND action='job_cancel' ORDER BY seq DESC LIMIT 1").get(job.project_id, job.id) as Row | undefined)?.created_at]] : []),
+    ...attempts.map((attempt: Row) => [`Patch turn ${attempt.turn ?? '?'}${attempt.check ? ' recorded a check' : ''}`, null]),
+    ...(options.startup_worker ? [[`Startup cleanup: ${options.startup_worker.state}`, options.startup_worker.at]] : []),
+    ...outcomes.map(outcome => [`${outcome.kind}${outcome.detail ? ': ' + String(outcome.detail).slice(0, 300) : ''}`, outcome.created_at]),
+  ].filter(([, at], i) => at || i > 2).sort((left, right) => (left[1] ?? '\uffff').localeCompare(right[1] ?? '\uffff'));
+  const room = job.room_id ? db.prepare('SELECT seq,subject FROM discussions WHERE id=? AND project_id=?').get(job.room_id, job.project_id) as Row | undefined : undefined;
+  const post = room && typeof options.seat === 'string' ? db.prepare(`SELECT m.seq FROM messages m, json_each(CASE WHEN json_valid(m.evidence) THEN m.evidence ELSE '[]' END) e
+    WHERE m.discussion_id=? AND m.sender_id=? AND m.type='post' AND e.value IN (?,?) ORDER BY m.seq LIMIT 1`)
+    .get(job.room_id, 'seat:' + options.seat, handle, job.id) as Row | undefined : undefined;
+  const output = typeof options.output_artifact === 'string' ? db.prepare("SELECT id FROM artifacts WHERE id=? AND project_id=? AND kind='job_output'")
+    .get(options.output_artifact, job.project_id) as Row | undefined : undefined;
+  const outputHandle = output ? shortId(db, 'a', output.id) : null;
+  const title = shortText(job.prompt, 145) || handle;
+  const request = typeof job.prompt === 'string' && redactSecrets(job.prompt).trim() !== title ? job.prompt : '';
+  const showFullRequest = request && !room && request.length <= 700;
+  const showPatch = job.mode === 'edit' || !!options.diff_artifact || !!options.git_diff_error;
+  const showChecks = attempts.length > 0 || reviews.length > 0 || ![undefined, 'not_applicable'].includes(options.review_evidence?.state);
+  const modelEvidence = options.model_evidence;
+  const modelSource = modelEvidence?.source === ANTIGRAVITY_RECEIPT_SOURCE
+    ? '<p>Model source: Antigravity execution record</p>'
+    : modelEvidence?.reason ? `<p>Model verification: ${esc(evidenceWord(modelEvidence.reason))}</p>` : '';
+  const modelDetails = modelEvidence ? [
+    ['Selected', modelEvidence.selected_model, modelEvidence.selected_effort],
+    ['Configured', modelEvidence.configured_model, modelEvidence.configured_effort],
+    ['Served', modelEvidence.served_model, modelEvidence.served_effort],
+  ].map(([label, model, effort]) =>
+    `<p>${label} model: ${esc(evidenceWord(model) ?? 'Unverified')} · Effort: ${esc(evidenceWord(effort) ?? 'Unverified')}</p>`).join('') : '';
+  const timing = options.dispatch_timing;
+  const timingRows = [
+    ['Queued', job.created_at], ['Dispatch claimed', job.started_at],
+    ['Local admission finished', timing?.local_admission_finished_at],
+    ['Quota lookup started', timing?.quota_lookup_started_at], ['Quota lookup finished', timing?.quota_lookup_finished_at],
+    ['Worker started', timing?.worker_started_at], ['Worker request handed off', timing?.worker_handoff_at],
+    ['Provider session ready', timing?.session_ready_at], ['Provider request sent', timing?.provider_request_at],
+    ['First streamed answer text', timing?.first_output_at], ['Reply received', timing?.provider_reply_at],
+    ['Job finished', job.finished_at],
+  ];
+  const queueDwell = (Object.entries(options.queue_wait?.elapsed_ms ?? {}) as [string, number][])
+    .filter(([, ms]) => Number.isFinite(ms))
+    .map(([reason, ms]) => `<li>${esc(evidenceWord(reason))} - ${esc(ms)} ms</li>`).join('');
+  const timingDetails = timing
+    ? fold('Dispatch timing', `<ul>${timingRows.map(([label, at]) => `<li>${esc(label)} - ${esc(at ?? 'Unavailable')}</li>`).join('')}</ul>${queueDwell ? `<p>Observed gate wait</p><ul>${queueDwell}</ul>` : ''}`)
+    : '';
+  const charge = paidAttemptBilling({ route: job.route, status: job.status, started_at: job.started_at,
+    helper_job_id: job.helper_job_id, error: job.error, cost_usd: job.cost_usd, options });
+  const known = charge?.known ?? null;
+  const charged = known !== null && known > 0n;
+  const billing = charge?.unresolved
+    ? (known === null ? 'Unknown' : `${recordedUsd(known)} recorded - total unresolved`)
+    : charged ? `${recordedUsd(known)} confirmed` : 'No charge';
+  const noAnswer = charged && !sealedGroupResult(options) && !job.result && !outputHandle;
+  const billingDetails = charge && job.status !== 'completed'
+    ? `<p>Billing: ${billing}${noAnswer ? ' - no usable answer recorded' : ''}</p>` : '';
+  const quota = options.ag_quota_probe;
+  const quotaDetails = quota && Number.isFinite(quota.elapsed_ms)
+    ? `<p>Quota lookup: ${esc(quota.elapsed_ms)} ms · ${esc(evidenceWord(quota.outcome) ?? 'Unknown')}${quota.auth_scope === 'local-sign-in' ? ' · Local Antigravity sign-in' : ` · Account binding: ${esc(evidenceWord(quota.account_binding) ?? 'Unverified')}`}${quota.shared === true ? ' · Shared lookup' : ''}</p>` : '';
+  const actions = [
+    ...(showPatch ? ['<a href="#patch">Saved changes</a>'] : []),
+    ...(reviews.length ? [`<a href="/j/${reviews[0].seq}">Review j${reviews[0].seq}</a>`] : []),
+    `<a href="/j/${seq}/triage">Job triage</a>`, `<a href="/j/${seq}/handoff.txt">Copyable handoff</a>`,
+  ].join('');
+  const patchSection = showPatch ? `<section id="patch"><h2>Saved changes</h2><p>${esc(evidence)} ${esc(options.diff_stat ?? '')}</p>
+${Array.isArray(options.diff_omitted_files) && options.diff_omitted_files.length ? `<p>Omitted or partial sections (${esc(options.diff_omitted_count ?? options.diff_omitted_files.length)} total):</p><ul>${options.diff_omitted_files.slice(0, 8).map((name: string) => `<li>${esc(name)}</li>`).join('')}</ul>` : ''}
+${index ? `<ol start="${first + 1}">${index}</ol>` : ''}
+${first > 0 ? `<a href="/j/${seq}?file=${first - 100}#patch">Previous files</a> ` : ''}
+${first + 100 < sections.length ? `<a href="/j/${seq}?file=${first + 100}#patch">More files</a>` : ''}
+${excerpt ? fold('Patch content', pre(utf8Prefix(excerpt, MAX_EMBED)) + (excerpt.length > MAX_EMBED ? '<p>Display excerpt capped at 300 KiB.</p>' : ''), file !== null) : ''}</section>` : '';
+  const checks = showChecks ? fold('Checks and reviews', `
+${attempts.map((attempt: Row) => `<p>Turn ${esc(attempt.turn)} check: ${attempt.check ? esc(`${attempt.check.name ?? 'Approved check'} · ${attempt.check.error ?? (attempt.check.exit_code === 0 ? 'passed' : `exit ${attempt.check.exit_code ?? 'unknown'}`)}`) : 'No check result recorded'}</p>`).join('')}
+${reviews.map(review => `<p><a href="/j/${review.seq}">Review j${review.seq}</a> ${badge(review.status)} ${esc(review.consult_verdict ?? '')}${review.evidence ? ` · patch evidence ${esc(review.evidence)}` : ''}</p>`).join('')}
+${options.review_evidence && options.review_evidence.state !== 'not_applicable' ? `<p>Patch evidence supplied to this review: ${esc(options.review_evidence.state)}.</p>` : ''}`) : '';
+  const context = fold('Worker context', `
+${Array.isArray(options.ctx) && options.ctx.length ? `<p>Requested: ${esc(options.ctx.slice(0, 30).join(', '))}</p>` : ''}
+${Array.isArray(options.need_ctx_added) && options.need_ctx_added.length ? `<p>Added on continuation: ${esc(options.need_ctx_added.slice(0, 30).join(', '))}</p>` : ''}
+${contexts.length ? `<ul>${contexts.map(row => {
+    const coverage = coverageFor(row.id);
+    const source = Array.isArray(coverage) && coverage.length
+      ? `<ul>${coverage.slice(0, 30).map((item: Row) => `<li>${esc(item.ref)}${item.lines ? ` · lines ${esc(item.lines)}` : ''} · ${esc(item.state)}${item.reason ? ` · ${esc(item.reason)}` : ''}</li>`).join('')}${coverage.length > 30 ? `<li>${coverage.length - 30} additional entries</li>` : ''}</ul>`
+      : ' · Source coverage unavailable';
+    return `<li>${esc(row.phase)} · ${artifactLink(shortId(db, 'a', row.id) ?? row.id, { mode: 'live' })} ${esc(row.name)}${source}</li>`;
+  }).join('')}</ul>` : '<p>No context artifacts recorded.</p>'}`);
+  return page(`${handle} · ${title}`, `<div class="reader">
+<a href="/">Back to Activity</a>
+<h1 id="request">${esc(title)}</h1>
+<div class="meta"><span>Job ${handle} · ${esc(routeName(job.route))}</span>${statusBadge(job.status)}${task ? `<span>t${task.seq} ${esc(task.title)}</span>` : ''}</div>
+${room ? `<p><a href="/g/${room.seq}${post ? '#m' + post.seq : ''}">${post ? 'Read post in' : 'Open'} group g${room.seq}: ${esc(shortText(room.subject, 100))}</a></p>` : ''}
+${showFullRequest ? `<h2>Full request</h2>${readingText(request)}` : ''}
+${job.error ? `<h2 id="error">Saved error</h2>${readingText(job.error)}` : ''}
+${job.result ? `<h2 id="answer">${isOutputLimited(job.error) ? 'Saved partial answer' : 'Saved answer'}</h2>${readingText(job.result)}` : (!job.error ? '<p>No saved answer yet.</p>' : '')}
+${outputHandle ? `<p><a href="/a/${esc(outputHandle.slice(1))}">Read full saved output</a></p>` : ''}
+<nav class="reader-links" aria-label="Job evidence">${actions}</nav>
+${request && !showFullRequest ? fold('Full request', readingText(request)) : ''}
+${patchSection}${checks}${context}
+${fold('Job activity and metadata', `${modelDetails}${modelSource}${quotaDetails}${billingDetails}${timingDetails}<p>Base revision <code>${esc(job.base_revision ?? 'Unavailable')}</code></p><ul>${timeline.map(([label, at]) => `<li>${esc(label)} · ${esc(at ? when(at) : 'Time unavailable')}</li>`).join('')}</ul>`)}
+</div>`, footer({ mode: 'live' }));
+}
+
 /**
  * Serves the read-only pages on 127.0.0.1. A per-start token (in the printed URL, then an HttpOnly SameSite=Strict
  * cookie) keeps other local pages and processes out, and the Host check blocks DNS rebinding. GET and HEAD only.
@@ -663,7 +1171,7 @@ export interface Viewer { url: string; token: string; close(): Promise<void> }
 export async function startViewer(home: string, port = VIEWER_PORT): Promise<Viewer> {
   const db = openViewerDb(home);
   const token = randomBytes(24).toString('hex');
-  const same = (value: string | undefined) => !!value && value.length === token.length && timingSafeEqual(Buffer.from(value), Buffer.from(token));
+  const same = (value: string | undefined) => !!value && /^[0-9a-f]{48}$/.test(value) && timingSafeEqual(Buffer.from(value), Buffer.from(token));
   const server = http.createServer((request, response) => {
     const send = (status: number, body: string, headers: Record<string, string> = {}) => {
       response.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
@@ -685,9 +1193,36 @@ export async function startViewer(home: string, port = VIEWER_PORT): Promise<Vie
     if (!same(cookie)) return send(401, page('Sign-in needed', '<h1>Open the link the viewer printed</h1><p>This viewer only accepts the link with its start key, which the <code>view</code> command printed.</p>', ''));
     try {
       let m: RegExpExecArray | null;
-      if (url.pathname === '/') return send(200, renderRoomList(listRooms(db), { mode: 'live' }));
+      if (url.pathname === '/') {
+        const requestedKind = url.searchParams.get('kind'), number = Number(url.searchParams.get('page'));
+        const kind = requestedKind === 'groups' || requestedKind === 'jobs' ? requestedKind : 'all';
+        const page = Number.isSafeInteger(number) && number > 0 && number <= Math.floor(Number.MAX_SAFE_INTEGER / ACTIVITY_PAGE_SIZE) ? number : 1;
+        return send(200, renderActivity(db, kind, page));
+      }
       if (url.pathname === '/status') return send(200, renderStatus(loadStatus(db, home), { mode: 'live' }));
       if (url.pathname === '/tasks') return send(200, renderProjectTasks(db)!);
+      if (url.pathname === '/issues' || /^\/issues\/[1-9]\d*$/u.test(url.pathname)) {
+        const requested = Number(url.searchParams.get('page'));
+        const number = Number.isSafeInteger(requested) && requested > 0 && requested <= Math.floor(Number.MAX_SAFE_INTEGER / issuePageSize) ? requested : 1;
+        if (url.pathname === '/issues') return send(200, renderIssues(db, number));
+        const id = Number(url.pathname.slice('/issues/'.length));
+        const detail = Number.isSafeInteger(id) ? renderIssue(db, id, number) : null;
+        return detail ? send(200, detail) : send(404, page('Not found', '<h1>No such issue</h1><p><a href="/issues">All issues</a></p>', ''));
+      }
+      if ((m = /^\/j\/([1-9]\d*)\/(handoff\.txt|triage)$/.exec(url.pathname))) {
+        const detail = loadSavedJobRecords(db, Number(m[1]));
+        if (!detail) return send(404, page('Not found', '<h1>No such job</h1>', ''));
+        if (m[2] === 'handoff.txt') {
+          return send(200, jobBrief(db, detail).join('\n') + '\n', { 'content-type': 'text/plain; charset=utf-8' });
+        }
+        const lines = jobTriage(db, detail, home);
+        return send(200, page(`Triage ${detail.handle}`, `<p><a href="/j/${m[1]}">Job detail</a></p><h1>Triage ${detail.handle}</h1>${pre(lines.join('\n'))}`, footer({ mode: 'live' })));
+      }
+      if ((m = /^\/j\/([1-9]\d*)$/.exec(url.pathname))) {
+        const file = url.searchParams.get('file');
+        const detail = renderSavedJob(db, home, Number(m[1]), file === null ? null : /^\d+$/.test(file) ? Number(file) : -1);
+        return detail ? send(200, detail) : send(404, page('Not found', '<h1>No such job or file</h1>', ''));
+      }
       if ((m = /^\/p\/(\d+)\/tasks$/.exec(url.pathname))) {
         const tasks = renderProjectTasks(db, Number(m[1]), url.searchParams.get('base_job') ?? undefined);
         return tasks ? send(200, tasks) : send(404, page('Not found', '<h1>Project or edit base unavailable</h1><p><a href="/tasks">All projects</a></p>', ''));

@@ -144,8 +144,9 @@ const PROJECT_TOOLS: FunctionTool[] = [
       context_lines: { type: ['integer', 'null'], description: 'Lines of context around each match (0-10), or null for 0' } } } },
   { type: 'function', name: 'list_dir', strict: true,
     description: 'List a folder in the job folder: subfolders end with /, files show their size in bytes.',
-    parameters: { type: 'object', additionalProperties: false, required: ['path'], properties: {
-      path: { type: 'string', description: 'Folder relative to the job folder; "." for the job folder' } } } },
+    parameters: { type: 'object', additionalProperties: false, required: ['path', 'offset'], properties: {
+      path: { type: 'string', description: 'Folder relative to the job folder; "." for the job folder' },
+      offset: { type: ['integer', 'null'], description: 'Null for the first page, or the next offset from a prior result' } } } },
 ];
 
 /** Resolves a model-given path inside root with the ctx= rules (no escapes, secrets or AC data). */
@@ -222,10 +223,27 @@ export function projectTools(root: string, deny: string[]): ToolHost {
     list_dir(args) {
       const dir = resolveInside(root, String(args.path ?? '.'), deny);
       if (!fs.statSync(dir).isDirectory()) return 'error: not a folder';
-      const entries = fs.readdirSync(dir, { withFileTypes: true }).filter(e => !secretLike(e.name) && !deniedPath(path.join(dir, e.name), path.join(dir, e.name), deny))
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+        .filter(e => (e.isDirectory() || e.isFile()) && !secretLike(e.name) && !deniedPath(path.join(dir, e.name), path.join(dir, e.name), deny))
         .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
-      const lines = entries.slice(0, MAX_LIST).map(e => e.isDirectory() ? `${e.name}/` : `${e.name} ${(() => { try { return fs.statSync(path.join(dir, e.name)).size; } catch { return '?'; } })()}`);
-      return `${rel(dir)}/\n${lines.join('\n') || '(empty)'}${entries.length > MAX_LIST ? `\n(${entries.length - MAX_LIST} more not shown)` : ''}`;
+      const offset = Number.isSafeInteger(args.offset) ? Math.max(0, Number(args.offset)) : 0;
+      const header = rel(dir) + '/\n';
+      const lines: string[] = [];
+      let chars = header.length;
+      for (const entry of entries.slice(offset, offset + MAX_LIST)) {
+        let line = entry.name + '/';
+        if (entry.isFile()) {
+          let size: number | string = '?';
+          try { size = fs.lstatSync(path.join(dir, entry.name)).size; } catch { /* entry changed since the listing */ }
+          line = `${entry.name} ${size}`;
+        }
+        if (chars + line.length + 1 > TOOL_RESULT_CHARS - 100 && lines.length) break;
+        chars += line.length + 1;
+        lines.push(line);
+      }
+      const next = offset + lines.length;
+      return header + (lines.join('\n') || '(empty)') +
+        (next < entries.length ? `\n(${entries.length - next} more; next offset ${next})` : '');
     },
   };
   return {

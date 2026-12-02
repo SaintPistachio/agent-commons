@@ -34,7 +34,7 @@ function nextZonedTimeMs(hour24: number, minute: number, zone: string, now: numb
   } catch { return null; }
 }
 
-export function cooldownUntil(message: string, now = Date.now()): string {
+export function reportedCooldownUntil(message: string, now = Date.now()): string | null {
   const plausible = (ms: number) => Number.isFinite(ms) && ms > now && ms - now <= MAX_AHEAD_MS;
   const candidates: number[] = [];
   const epoch = /\|(\d{10})\b/.exec(message);  // "usage limit reached|1795176000" (epoch seconds)
@@ -52,5 +52,17 @@ export function cooldownUntil(message: string, now = Date.now()): string {
   }
   const relative = /\bin (\d{1,4}) ?(second|minute|hour|day)s?\b/i.exec(message);
   if (relative) candidates.push(now + Number(relative[1]) * UNIT_MS[relative[2].toLowerCase()]);
-  return new Date(candidates.find(plausible) ?? now + DEFAULT_MS).toISOString();
+  const compact = /\bresets? in\s+(\d{1,4}h(?:\s*\d{1,4}m)?(?:\s*\d{1,4}s)?|\d{1,4}m(?:\s*\d{1,4}s)?|\d{1,4}s)\b/i.exec(message);
+  if (compact) {
+    const units = { h: 3600000, m: 60000, s: 1000 };
+    const offset = [...compact[1].toLowerCase().matchAll(/(\d+)([hms])/g)]
+      .reduce((ms, [, amount, unit]) => ms + Number(amount) * units[unit as keyof typeof units], 0);
+    candidates.push(now + offset);
+  }
+  const at = candidates.find(plausible);
+  return at === undefined ? null : new Date(at).toISOString();
+}
+
+export function cooldownUntil(message: string, now = Date.now()): string {
+  return reportedCooldownUntil(message, now) ?? new Date(now + DEFAULT_MS).toISOString();
 }

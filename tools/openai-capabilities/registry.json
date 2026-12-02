@@ -248,6 +248,7 @@
     "gpt-6.2-sol": {
       "capabilities": {
         "responses": {
+          "reasoning_modes": ["standard", "pro"],
           "endpoint": "/v1/responses",
           "verified_at": "2026-11-20",
           "tiers": {
@@ -305,7 +306,8 @@
             "https://developers.openai.com/api/docs/pricing",
             "https://developers.openai.com/api/docs/guides/batch",
             "https://developers.openai.com/api/docs/guides/prompt-caching",
-            "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+            "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+            "https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode"
           ]
         }
       }
@@ -313,6 +315,7 @@
     "gpt-6.2-astra": {
       "capabilities": {
         "responses": {
+          "reasoning_modes": ["standard", "pro"],
           "endpoint": "/v1/responses",
           "verified_at": "2026-11-20",
           "tiers": {
@@ -370,7 +373,8 @@
             "https://developers.openai.com/api/docs/pricing",
             "https://developers.openai.com/api/docs/guides/batch",
             "https://developers.openai.com/api/docs/guides/prompt-caching",
-            "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+            "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+            "https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode"
           ]
         }
       }

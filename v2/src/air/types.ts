@@ -16,7 +16,7 @@ export interface AirNode {
 export interface AirPacket { project?: string; op?: string; nodes: AirNode[] }
 
 export type AirOp = 'ref' | 'tnew' | 'tclm' | 'tupd' | 'trel' | 'dec' | 'chk' | 'ask' | 'rep' | 'ack'
-  | 'dopen' | 'dpost' | 'dclose' | 'art' | 'job' | 'jcan' | 'ropen' | 'rstep' | 'need';
+  | 'dopen' | 'dpost' | 'dclose' | 'art' | 'job' | 'jcan' | 'ropen' | 'rstep' | 'need' | 'irep';
 
 /** Handle letters: project, task, decision, checkpoint, discussion (g), message, artifact, job. */
 export type HandleKind = 'p' | 't' | 'd' | 'c' | 'g' | 'm' | 'a' | 'j';

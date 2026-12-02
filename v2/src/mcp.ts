@@ -7,7 +7,7 @@ import { toolReply, toolError } from './mcp-reply.ts';
 
 /**
  * stdio MCP bridge: node v2/src/mcp.ts --connection <file>. The file is re-read per call. Its optional toolProfile
- * picks the catalog: "full" (default, every tool) or "air" (air_sync, air_tx, air_get, art_put only).
+ * picks the catalog: "full" (default, every tool) or "air" (the compact AIR-T catalog).
  */
 const index = process.argv.indexOf('--connection'), file = index >= 0 ? process.argv[index + 1] : undefined;
 if (!file) throw new Error('CONNECTION_FILE_REQUIRED');

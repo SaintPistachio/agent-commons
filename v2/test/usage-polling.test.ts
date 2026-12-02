@@ -27,6 +27,7 @@ test('schema 22 preserves quota readings and carries forward an active schema 21
     CREATE TABLE platform_state (adapter_id TEXT PRIMARY KEY, cooldown_until TEXT, updated_at TEXT);
     CREATE TABLE projects (id TEXT PRIMARY KEY);
     CREATE TABLE tasks (id TEXT PRIMARY KEY, depends_on TEXT NOT NULL DEFAULT '[]');
+    CREATE TABLE jobs (id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
     CREATE TABLE usage_windows (route TEXT, pool TEXT, window TEXT, source TEXT, remaining_percent REAL, resets_at TEXT);
     PRAGMA user_version = 21;
   `);
